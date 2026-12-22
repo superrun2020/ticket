@@ -209,3 +209,73 @@ class MailboxAdminTests(unittest.TestCase):
         self.assertEqual(self.client.get(expanded).status_code, 403)
         self.client.cookies.clear()
         self.assertEqual(self.client.get(expanded).status_code, 401)
+
+    def test_dot_read_only_mail_and_scope(self):
+        path = "/api/admin/mailboxes/support/read-keys"
+        api = "/api/v1/mail/search"
+        with app.db() as conn:
+            email = conn.execute("SELECT email FROM mailboxes WHERE id='support'").fetchone()[0]
+            for i, mailbox in enumerate(["support", "support", "sales", "support"]):
+                tid = f"dot-ticket-{i}"
+                conn.execute("""INSERT INTO tickets(id,subject,customer_name,customer_email,mailbox_id,status,
+                    priority,assignee,created_at,updated_at) VALUES(?, 'Receipt','Buyer','test@example.com',?,
+                    'open','normal','test',?,?)""", (tid, mailbox, app.now(), app.now()))
+                conn.execute("""INSERT INTO messages(id,ticket_id,direction,sender_name,sender_email,body,created_at)
+                    VALUES(?,?,?,'Buyer','test@example.com','only-dot-测试正文',?)""",
+                    (f"dot-{i}",tid,"outbound" if i == 3 else "inbound",app.now()))
+        grant = {"workspace_id":"geekforest","email":email}
+        self.assertEqual(self.client.post(path, json=grant, headers={"Origin":"https://other.invalid"}).status_code,403)
+        self.assertEqual(self.client.post(path, json={**grant,"email":"other@example.com"}).status_code,404)
+        self.assertEqual(self.client.post(path, json={**grant,"days":9999}).status_code,422)
+        self.login("eddy-personal")
+        self.assertEqual(self.client.post(path, json=grant).status_code,403)
+        self.login("geekforest")
+        created = self.client.post(path, json=grant)
+        self.assertEqual(created.status_code,200)
+        self.assertEqual(created.headers["cache-control"],"no-store")
+        token = created.json()["token"]
+        key_id = created.json()["key"]["id"]
+        revoke = path + "/" + key_id + "/revoke"
+        self.assertNotIn(token,self.client.get(path).text)
+        auth = {"Authorization":"Bearer "+token}
+        self.assertEqual(self.client.post(api,json={}).status_code,401)
+        with TestClient(app.app,base_url="https://testserver",headers=auth) as dot:
+            self.assertEqual(dot.get("/api/admin/mailboxes").status_code,401)
+            self.assertEqual(dot.post("/api/mail/incoming",json={}).status_code,401)
+            self.assertEqual(dot.post(api,json={"mailbox_id":"sales"}).status_code,422)
+            self.assertEqual(dot.post(api,json={"limit":21}).status_code,422)
+            result=dot.post(api,json={"query":"测试正文","sender":"TEST@","limit":1})
+            self.assertEqual(result.status_code,200)
+            self.assertEqual(result.headers["cache-control"],"no-store")
+            self.assertEqual(result.json()["messages"][0]["message_id"],"dot-1")
+            self.assertNotIn("body",result.json()["messages"][0])
+            cursor=result.json()["next_cursor"]
+            page=dot.post(api,json={"query":"only-dot","cursor":cursor}).json()
+            self.assertEqual([x["message_id"] for x in page["messages"]],["dot-0"])
+            self.assertIsNone(page["next_cursor"])
+            detail=dot.post(api,json={"message_id":"dot-1"}).json()
+            self.assertEqual(detail["messages"][0]["body"],"only-dot-测试正文")
+            for mid in ("dot-2","dot-3","unknown"):
+                self.assertEqual(dot.post(api,json={"message_id":mid}).status_code,404)
+                self.assertEqual(dot.post(api,json={"cursor":mid}).status_code,400)
+            with app.db() as conn:
+                self.assertEqual(conn.execute("SELECT is_read FROM messages WHERE id='dot-1'").fetchone()[0],0)
+                self.assertNotEqual(conn.execute("SELECT digest FROM mailbox_read_keys").fetchone()[0],token)
+                conn.execute("UPDATE mailboxes SET enabled=0 WHERE id='support'")
+            self.assertEqual(dot.post(api,json={}).status_code,401)
+            with app.db() as conn:
+                conn.execute("UPDATE mailboxes SET enabled=1 WHERE id='support'")
+                conn.execute("UPDATE users SET is_admin=0 WHERE id='user-admin'")
+            self.assertEqual(dot.post(api,json={}).status_code,401)
+            with app.db() as conn:
+                conn.execute("UPDATE users SET is_admin=1 WHERE id='user-admin'")
+                conn.execute("UPDATE mailbox_read_keys SET expires_at=1")
+            self.assertEqual(dot.post(api,json={}).status_code,401)
+            with app.db() as conn:
+                conn.execute("UPDATE mailbox_read_keys SET expires_at=?", (int(time.time())+600,))
+            self.login("eddy-personal")
+            self.assertEqual(self.client.post(revoke).status_code,404)
+            self.login("geekforest")
+            self.assertEqual(self.client.post(revoke).status_code,200)
+            self.assertEqual(dot.post(api,json={}).status_code,401)
+            self.assertFalse(self.client.get(path).json()["keys"])

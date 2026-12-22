@@ -32,6 +32,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from pydantic import BaseModel, EmailStr, Field
 from cryptography.fernet import Fernet, InvalidToken
 import pymysql
+import mail_api
 from starlette.middleware.gzip import GZipMiddleware
 
 
@@ -183,6 +184,11 @@ def password_matches(password: str, stored: str) -> bool:
 
 @app.middleware("http")
 async def require_login(request: Request, call_next):
+    if request.url.path == mail_api.SEARCH_PATH and request.method == "POST":
+        # The read-only endpoint authenticates a mailbox key, never a browser session.
+        if not request.headers.get("authorization", "").lower().startswith("bearer gfm_"):
+            return JSONResponse({"ok": False, "error": "INVALID_MAIL_KEY"}, status_code=401)
+        return await call_next(request)
     if request.url.path.startswith(INTERNAL_PROJECT_API_PREFIX) or request.url.path == "/api/integrations/telegram/incoming":
         if internal_api_authorized(request):
             return await call_next(request)
@@ -1710,6 +1716,8 @@ def public_mailbox_config(mailbox: dict, cfg: Optional[dict] = None) -> dict:
 @app.exception_handler(RequestValidationError)
 async def safe_mailbox_validation(request: Request, exc: RequestValidationError):
     # FastAPI's default validation response includes the rejected input.
+    if request.url.path == mail_api.SEARCH_PATH or '/read-keys' in request.url.path:
+        return JSONResponse({"ok": False, "error": "INVALID_MAIL_API_INPUT"}, status_code=422)
     if request.url.path in {"/api/admin/feishu-mailboxes", "/api/admin/mail-service/mailboxes"}:
         return JSONResponse({"ok": False, "error": "INVALID_MAILBOX_INPUT"}, status_code=422)
     return await request_validation_exception_handler(request, exc)
@@ -2786,3 +2794,4 @@ def static(filename: str):
 import feishu
 import sys
 feishu.install(sys.modules[__name__])
+mail_api.install(sys.modules[__name__])
