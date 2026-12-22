@@ -33,8 +33,8 @@ async function api(url, payload) {
   return result;
 }
 
-function inbox(address) {
-  const query = new URLSearchParams({workspace: data.workspace_id});
+function inbox(address, workspace = data.workspace_id) {
+  const query = new URLSearchParams({workspace});
   if (address) query.set('mailbox', address);
   return '/?' + query;
 }
@@ -86,15 +86,26 @@ function row(mailbox) {
   const item = element('article', '', 'row');
   const identity = element('div', '', 'identity');
   const link = element(enabled ? 'a' : 'strong', email);
-  if (enabled) link.href = inbox(email);
+  if (enabled) link.href = inbox(email, mailbox.workspace_id);
+  const actions = element('div', '', 'actions');
+  actions.append(copyButton('复制邮箱', () => email));
+  identity.append(link, element('span', mailbox.workspace_name, 'workspace-label'));
+  item.append(identity, element('span', enabled ? '已启用' : '已停用', enabled ? 'badge' : 'badge off'), actions);
+  if (mailbox.workspace_id !== data.workspace_id) {
+    identity.append(element('p', [name, mailbox_tag].filter(Boolean).join(' · ')));
+    if (enabled) {
+      const open = element('a', '切换并打开', 'open-workspace');
+      open.href = link.href;
+      actions.append(open);
+    }
+    return item;
+  }
   const service = {feishu: '飞书邮箱', google: 'Google', stalwart: 'Mail2', standard: '标准邮箱'}[provider] || provider;
   const imap = config.imap_host + ':' + config.imap_port;
   const smtp = config.smtp_host + ':' + config.smtp_port;
-  identity.append(link, element('p', [name, mailbox_tag, service].filter(Boolean).join(' · ')),
+  identity.append(element('p', [name, mailbox_tag, service].filter(Boolean).join(' · ')),
     element('small', 'IMAP ' + imap + '　 SMTP ' + smtp));
-  const actions = element('div', '', 'actions');
-  actions.append(copyButton('复制邮箱', () => email),
-    copyButton('复制 SMTP/IMAP', () => [
+  actions.append(copyButton('复制 SMTP/IMAP', () => [
       'Email: ' + email, 'IMAP: ' + imap + ' SSL', 'IMAP username: ' + config.imap_username,
       'SMTP: ' + smtp + (config.smtp_ssl ? ' SSL' : ' STARTTLS'), 'SMTP username: ' + config.smtp_username,
     ].join('\n')));
@@ -112,30 +123,42 @@ function row(mailbox) {
     actions.append(button);
     if (check) identity.append(element('p', check.text, check.pending ? '' : check.ready ? 'pass' : 'warn'));
   }
-  item.append(identity, element('span', enabled ? '已启用' : '已停用', enabled ? 'badge' : 'badge off'), actions);
   return item;
+}
+
+function searchText(value) {
+  return String(value || '').normalize('NFKC').toLowerCase().replace(/\s+/g, '');
 }
 
 function render() {
   if (!data) return;
-  const query = $('#search').value.trim().toLowerCase();
+  const query = searchText($('#search').value);
+  const scope = $('#scope').value;
   const status = $('#filter').value;
-  const items = data.mailboxes.filter(m => (!status || String(Number(m.enabled)) === status)
-    && [m.name, m.email, m.mailbox_tag].some(value => String(value).toLowerCase().includes(query)));
+  const items = data.mailboxes.filter(m => (!scope || m.workspace_id === scope)
+    && (!status || String(Number(m.enabled)) === status)
+    && (!query || [m.name, m.email, m.mailbox_tag, m.workspace_name, m.workspace_id]
+      .some(value => searchText(value).includes(query))));
   $('#count').textContent = items.length + ' 个邮箱';
   $('#list').replaceChildren(...(items.length ? items.map(row) :
-    [element('p', data.mailboxes.length ? '没有匹配的邮箱' : '当前工作区暂无邮箱', 'empty')]));
+    [element('p', data.mailboxes.length ? '没有匹配的邮箱' : '暂无邮箱', 'empty')]));
 }
 
 async function load(message = '') {
   $('#refresh').disabled = $('#create').disabled = $('#bind').disabled = true;
   $('#status').textContent = message || '正在加载邮箱…';
   try {
-    const next = await api('/api/admin/mailboxes');
+    const next = await api('/api/admin/mailboxes?all_workspaces=true');
     if ((params.has('workspace') && params.get('workspace') !== next.workspace_id)
         || (data && data.workspace_id !== next.workspace_id)) throw new Error('WORKSPACE_CHANGED');
     data = next;
-    $('#workspace').textContent = data.workspace_name;
+    $('#workspace').textContent = '当前工作区 · ' + data.workspace_name;
+    const scope = $('#scope');
+    const previous = scope.value;
+    const workspaces = new Map(data.mailboxes.map(m => [m.workspace_id, m.workspace_name]));
+    scope.replaceChildren(new Option('全部工作区', ''),
+      ...Array.from(workspaces, ([id, name]) => new Option(name, id)));
+    scope.value = workspaces.has(previous) ? previous : '';
     $('#back').href = inbox(params.get('mailbox'));
     $('#bind').hidden = data.workspace_id !== 'geekforest';
     $('#create').disabled = $('#bind').disabled = false;
@@ -223,12 +246,17 @@ $('#editor').onsubmit = async event => {
     const result = await api(binding ? '/api/admin/feishu-mailboxes' : '/api/admin/mail-service/mailboxes', payload);
     dialog.close();
     $('#search').value = result.mailbox.email;
-    $('#filter').value = '';
+    $('#scope').value = $('#filter').value = '';
     const hostedId = !binding && result.mailbox.mailbox_id;
     await load(result.mailbox.email + (binding ? ' 已绑定，IMAP 和 SMTP 登录验证通过。' : ' 已创建。'));
     if (hostedId && data) void verify(hostedId);
   } catch (error) {
-    $('#formStatus').textContent = errors[error.message] || '未能确认操作结果，请刷新列表核对后再试。';
+    const address = binding ? payload.mailbox_email : payload.username + '@' + payload.domain;
+    const existing = error.message === 'MAILBOX_EXISTS' &&
+      data.mailboxes.find(m => m.email.toLowerCase() === address.toLowerCase());
+    $('#formStatus').textContent = existing
+      ? '邮箱已存在于「' + existing.workspace_name + '」，可在全部工作区中搜索该地址。'
+      : errors[error.message] || '未能确认操作结果，请刷新列表核对后再试。';
   } finally {
     $('#password').value = '';
     resetPasswordNote();
@@ -238,7 +266,7 @@ $('#editor').onsubmit = async event => {
 dialog.oncancel = event => { if (saving) event.preventDefault(); };
 dialog.onclose = () => { editorVersion++; $('#editor').reset(); };
 $('#close').onclick = $('#cancel').onclick = () => dialog.close();
-$('#search').oninput = $('#filter').onchange = render;
+$('#search').oninput = $('#scope').onchange = $('#filter').onchange = render;
 $('#bind').onclick = () => openEditor(true);
 $('#create').onclick = () => openEditor(false);
 $('#refresh').onclick = () => load();

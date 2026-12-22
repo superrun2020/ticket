@@ -1,8 +1,9 @@
 # 邮箱管理
 
-管理员从收件箱进入 `/admin/mailboxes`，工作区由登录会话确定。URL 中的邮箱和工作区仅用于校验和返回收件箱。更换工作区前先回到收件箱。原有「飞书绑定与通知」继续管理个人身份和订阅。
+管理员从收件箱进入 `/admin/mailboxes`，工作区由登录会话确定。URL 中的邮箱和工作区仅用于校验和返回收件箱。邮箱列表默认搜索所有已加入的工作区，可按工作区和启用状态筛选。点击其他工作区的邮箱会切换到该工作区并打开收件箱。新建和绑定仍在当前登录工作区执行。原有「飞书绑定与通知」继续管理个人身份和订阅。
 
 - `GET /api/admin/mailboxes` 返回当前工作区的 `workspace_id`、`workspace_name`、`tags` 和 `mailboxes`。列表含服务商、连接参数和是否允许复制密码。飞书专用密码不通过管理或客户端配置接口返回。
+- 管理页调用 `GET /api/admin/mailboxes?all_workspaces=true`。此可选参数默认关闭。开启后，服务端按管理员的工作区成员关系追加其他工作区的目录信息，仅含 `id`、`name`、`email`、`mailbox_tag`、`enabled`、`workspace_id`、`workspace_name`，不包括连接配置和工单统计。
 - `GET /api/admin/mailbox-domains` 返回 Mail2 可用的 `domains` 名称列表。
 - `POST /api/admin/mail-service/mailboxes` 创建 Mail2 邮箱。提交 `workspace_id`、`domain`、`username`、`display_name`、`mailbox_tag`、`password`。新页面提交 `receive_new_mail: true`，让新邮箱接收新邮件并建单。旧入口未传此参数时保持既有建单策略。
 - `POST /api/admin/feishu-mailboxes` 仅允许 GeekForest 管理员在该工作区绑定已有的飞书邮箱。需开启飞书第三方邮件客户端。使用客户端专用密码验证 IMAP 和 SMTP，读取 INBOX 的 UIDNEXT，成功后将加密凭据、邮箱和游标一起保存。验证不发送邮件。首轮从绑定时的 UIDNEXT 开始，不拉历史邮件。两类新入口接入的新邮件均不自动发送建单确认信。

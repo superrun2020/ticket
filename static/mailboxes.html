@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>邮箱管理 · GeekForest Mail</title>
   <link rel="icon" href="/static/favicon.ico">
-  <link rel="stylesheet" href="/static/mailboxes.css?v=20261222-2">
-  <script defer src="/static/mailboxes.js?v=20261222-2"></script>
+  <link rel="stylesheet" href="/static/mailboxes.css?v=20261222-search-1">
+  <script defer src="/static/mailboxes.js?v=20261222-search-1"></script>
 </head>
 <body>
   <header><nav>
@@ -23,11 +23,12 @@
     </div>
     <section aria-label="工作区邮箱">
       <div class="toolbar">
-        <input id="search" type="search" placeholder="搜索邮箱地址、名称或标签" aria-label="搜索邮箱">
+        <input id="search" type="search" placeholder="搜索邮箱地址、名称、标签或工作区" aria-label="搜索邮箱">
+        <select id="scope" aria-label="筛选工作区"><option value="">全部工作区</option></select>
         <select id="filter" aria-label="筛选邮箱状态">
           <option value="">全部状态</option><option value="1">已启用</option><option value="0">已停用</option>
         </select>
-        <span id="count"></span>
+        <span id="count" aria-live="polite"></span>
         <button id="refresh">刷新</button>
       </div>
       <p id="status" role="status">正在加载邮箱…</p>

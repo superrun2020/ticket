@@ -179,3 +179,33 @@ class MailboxAdminTests(unittest.TestCase):
         worker._sync_config([cfg])
         self.assertFalse(mail_worker.load_configs(self.root))
         self.assertEqual(self.client.post(url).status_code, 404)
+
+    def test_all_workspaces_is_membership_scoped_and_directory_only(self):
+        with app.db() as conn:
+            for wid in ("google-admob", "private"):
+                conn.execute("INSERT INTO workspaces VALUES(?,?,?,?,?)", (wid, wid, wid, app.now(), app.now()))
+                conn.execute("""INSERT INTO mailboxes(id,name,email,color,created_at,workspace_id)
+                                VALUES(?,?,?,'#000000',?,?)""",
+                             (wid, wid, wid+"@example.com", app.now(), wid))
+            conn.execute("INSERT INTO workspace_memberships VALUES('user-admin','google-admob','admin',?)", (app.now(),))
+        url = "/api/admin/mailboxes"
+        expanded = url + "?all_workspaces=true"
+        self.assertNotIn("google-admob@example.com", self.client.get(url).text)
+        with patch.object(app, "mailbox_runtime_configs", return_value={"google-admob":{"password":secrets.token_urlsafe()}}):
+            response = self.client.get(expanded)
+            self.assertEqual(response.status_code, 200)
+            result = response.json()
+            self.assertEqual(result["workspace_id"], "geekforest")
+            by_id = {m["id"]: m for m in result["mailboxes"]}
+            self.assertNotIn("private", by_id)
+            self.assertEqual(set(by_id["google-admob"]),
+                             {"id","name","email","workspace_id","workspace_name","mailbox_tag","enabled"})
+            self.assertEqual(self.client.post(url + "/google-admob/secret").status_code, 404)
+        with app.db() as conn:
+            conn.execute("DELETE FROM workspace_memberships WHERE workspace_id='google-admob'")
+        self.assertNotIn("google-admob@example.com", self.client.get(expanded).text)
+        with app.db() as conn:
+            conn.execute("UPDATE users SET is_admin=0")
+        self.assertEqual(self.client.get(expanded).status_code, 403)
+        self.client.cookies.clear()
+        self.assertEqual(self.client.get(expanded).status_code, 401)

@@ -21,7 +21,10 @@ button:disabled{opacity:.55;cursor:default}
 .primary:hover{color:white;background:#4b43be}
 :focus-visible{outline:3px solid #bfbaff;outline-offset:2px}
 section{margin-top:22px;border:1px solid var(--line);background:#fff;border-radius:14px;overflow:hidden}
-.toolbar{padding:18px 22px}
+.toolbar{padding:18px 22px;flex-wrap:wrap}
+#scope{max-width:210px}
+.workspace-label{display:inline-block;font-size:12px;color:#534ca8;background:#f2f1ff;border-radius:5px;padding:2px 7px;margin-left:8px;vertical-align:1px}
+.open-workspace{font-size:13px;font-weight:500;padding:6px 10px;white-space:nowrap}
 #search{width:min(340px,42%);background:#f8f9fc}
 #count{margin-left:auto;color:#777e91;font-size:13px}
 #status{padding:12px 22px;color:#5149b4;background:#f6f5ff}
@@ -57,6 +60,11 @@ form .actions{justify-content:flex-end;margin-top:24px}
   h1{width:100%;font-size:23px}
   .toolbar,.row{padding:14px;gap:10px}
   #search,.row .actions{width:100%}
+  #scope{flex:1 1 152px;max-width:none}
+  #count{min-width:72px}
+  #count{margin-left:0;margin-right:auto}
+  #workspace{text-align:right;font-size:12px;max-width:55%}
+  .workspace-label{display:table;margin:4px 0 0}
   .identity{flex-basis:65%}
   .row button{padding:6px 8px;font-size:12px}
   form{padding:18px}

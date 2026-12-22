@@ -1779,7 +1779,7 @@ def bind_feishu_mailbox(payload: FeishuMailboxIn, request: Request):
 
 
 @app.get("/api/admin/mailboxes")
-def admin_mailboxes(request: Request):
+def admin_mailboxes(request: Request, all_workspaces: bool = False):
     context = require_admin(request)
     configs = mailbox_runtime_configs()
     with db() as conn:
@@ -1801,6 +1801,16 @@ def admin_mailboxes(request: Request):
             item["config"].update(imap_host="imap.feishu.cn", smtp_host="smtp.feishu.cn")
         item["password_available"] = item["provider"] != "feishu" and bool((cfg or {}).get("password"))
         mailboxes.append(item)
+    if all_workspaces:
+        # Directory entries only. Runtime configuration and actions stay in the active workspace.
+        with db() as conn:
+            mailboxes.extend(dict(row) for row in conn.execute("""
+                SELECT m.id, m.name, m.email, m.mailbox_tag, m.enabled, m.workspace_id, w.name workspace_name
+                FROM workspace_memberships wm
+                JOIN workspaces w ON w.id=wm.workspace_id
+                JOIN mailboxes m ON m.workspace_id=w.id
+                WHERE wm.user_id=? AND w.id<>?
+                ORDER BY w.name, m.email""", (context["id"], context["workspace_id"])))
     return {"ok": True, "mailboxes": mailboxes, "workspace_id": context["workspace_id"],
             "workspace_name": context["workspace_name"], "tags": mailbox_tags_for_workspace(context["workspace_id"])}
 
