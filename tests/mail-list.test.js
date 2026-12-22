@@ -46,7 +46,7 @@ test('delegated mail-list click opens a ticket after the list is redrawn', () =>
 test('mail navigation exposes a mailbox selector and cache-busted app script', () => {
   assert.match(indexSource, /id="mailboxQuickSwitcher"/);
   assert.match(indexSource, /邮箱列表/);
-  assert.match(indexSource, /app\.js\?v=20261222-mailboxes-1/);
+  assert.match(indexSource, /app\.js\?v=20261222-topnav-1/);
   assert.match(indexSource, /mailbox-tools\.js\?v=20261111-dns-config-2/);
   assert.match(indexSource, /id="mailboxSearchDialog"/);
   assert.match(indexSource, /id="mailboxSettingsDialog"/);
@@ -73,4 +73,13 @@ test('session exposes the default mailbox so the first list request is scoped', 
   assert.match(backendSource, /default_mailbox_id/);
   const init = appSource.slice(appSource.indexOf('async function loadSession()'), appSource.indexOf('function showLoadError()'));
   assert.match(init, /state\.mailbox = state\.displayMode === 'ticket' \? 'all' : \(session\.default_mailbox_id \|\| 'all'\);[^]*await load\(\)/);
+});
+
+test('top navigation owns each integration once and preserves admin-only defaults', () => {
+  const menu = indexSource.split('<nav id="topMenu"')[1].split('</nav>')[0];
+  for (const id of ['userAdminNav','mailboxAdminNav','googleMailboxNav','mailServiceNav','telegramNav','feishuSettings']) {
+    assert.equal(indexSource.split('id="' + id + '"').length, 2);
+    assert.ok(menu.includes('id="' + id + '"' + (id === 'feishuSettings' ? '>' : ' hidden>')));
+  }
+  assert.ok(!indexSource.includes('id="userAdminButton"'));
 });
