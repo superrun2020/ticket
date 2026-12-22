@@ -44,6 +44,11 @@ form{padding:26px}
 label{display:grid;gap:6px;margin-top:18px;font-weight:500;min-width:0}
 label input,label select{width:100%;font-weight:400}
 .pair{display:grid;grid-template-columns:1fr 1.15fr;gap:12px}
+.password-row{display:flex;gap:8px;margin-top:6px}
+.password-row input{flex:1}
+#generatePassword{color:var(--accent);border-color:#ccc8fa;background:#f6f5ff}
+#generatePassword:hover{background:#eeecff}
+#passwordNote{margin-top:6px;color:#52617a;font-size:13px}
 #formStatus{margin-top:12px;color:#b83830}
 form .actions{justify-content:flex-end;margin-top:24px}
 @media(max-width:740px){
