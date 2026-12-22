@@ -776,6 +776,15 @@ def mail_tls_ready() -> bool:
     return ready
 
 
+def mail2_primary_mx(records: list[str]) -> bool:
+    routes = [(int(parts[0]), parts[1].lower().rstrip(".")) for value in records
+              if len(parts := value.split()) == 2 and parts[0].isdigit()]
+    if not routes:
+        return False
+    priority = min(routes)[0]
+    return {host for rank, host in routes if rank == priority} == {"mail2.willech.com"}
+
+
 def domain_mail_status(domain: dict, tls_ready: bool, force: bool = False) -> dict:
     name = domain["name"]
     zone = domain.get("dns_zone_file", "")
@@ -813,11 +822,18 @@ def domain_mail_status(domain: dict, tls_ready: bool, force: bool = False) -> di
     selectors = list(dict.fromkeys(selectors))
     selector_names = [selector.rstrip(".") if selector.endswith(f".{name}.") else selector.rstrip(".") for selector in selectors]
     dkim_results = [dns_short(selector, "TXT") for selector in selector_names]
-    mx_ok = any("mail2.willech.com" in value.lower() for value in mx_records)
+    mx_ok = mail2_primary_mx(mx_records)
     spf_values = [value.replace('" "', '').replace('"', '') for value in txt_records if "v=spf1" in value.lower()]
-    spf_ok = len(spf_values) == 1 and bool(re.search(r"(?:^|\s)[+?~-]?mx(?::|/|\s|$)", spf_values[0], re.I))
-    dkim_ok = len(selector_names) >= 2 and all(any("v=dkim1" in value.lower() for value in values) for values in dkim_results)
-    dmarc_ok = any("v=dmarc1" in value.lower() for value in dmarc_records)
+    spf_ok = len(spf_values) == 1 and bool(re.search(r"(?:^|\s)\+?mx(?:\s|$)", spf_values[0], re.I))
+    from mail_dns import zone_txt_records
+    try:
+        expected_txt = zone_txt_records(name, zone)
+    except Exception:
+        expected_txt = {}
+    dkim_ok = len(selector_names) >= 2 and all(
+        len(values) == 1 and values[0].replace('" "', '').replace('"', '') == expected_txt.get(selector.removesuffix('.' + name))
+        for selector, values in zip(selector_names, dkim_results))
+    dmarc_ok = len(dmarc_records) == 1 and "v=dmarc1" in dmarc_records[0].lower()
     checks = [
         {"id": "bound", "name": "域名已绑定", "passed": bool(domain["enabled"]),
             "detail": "Stalwart 域名已启用" if domain["enabled"] else "Stalwart 域名未启用"},
@@ -1589,6 +1605,47 @@ def mail_service_catalog(request: Request):
         "mailboxes": accounts, "workspaces": workspaces, "tag_suggestions": tag_suggestions}
 
 
+@app.post("/api/mailboxes/{mailbox_id}/checks/{check_id}/configure")
+def configure_mailbox_check(mailbox_id: str, check_id: str, request: Request):
+    context = require_admin(request)
+    origin = os.getenv('TICKET_PUBLIC_BASE_URL', '').rstrip('/') or str(request.base_url).rstrip('/')
+    if request.headers.get('origin') != origin:
+        raise HTTPException(403, detail={'error': 'ORIGIN_REJECTED'})
+    if check_id not in {'bound', 'mx', 'spf', 'dkim', 'dmarc', 'tls'}:
+        raise HTTPException(422, detail={'error': 'INVALID_CHECK'})
+    data = mailbox_settings(mailbox_id, request)
+    domain_name = normalize_mail_domain(data['domain']['name'])
+    from mail_dns import configure_mail_dns, repair_lock
+    if not repair_lock.acquire(blocking=False):
+        raise HTTPException(409, detail={'error': 'DNS_CONFIG_BUSY'})
+    try:
+        domain = next((item for item in stalwart_list('Domain') if item.get('name', '').lower() == domain_name), None)
+        if not domain:
+            raise HTTPException(409, detail={'error': 'MAIL_DOMAIN_NOT_CONFIGURED'})
+        if check_id == 'bound':
+            result = stalwart_jmap([['x:Domain/set', {'update': {str(domain['id']): {'isEnabled': True}}}, 'enableDomain']])
+            if stalwart_result(result, 'enableDomain').get('notUpdated'):
+                raise HTTPException(502, detail={'error': 'DOMAIN_ENABLE_FAILED'})
+            sync_stalwart_catalog()
+        elif check_id != 'tls':
+            configure_mail_dns(domain_name, domain.get('dnsZoneFile', ''), check_id)
+        global mail_tls_status_cache
+        mail_tls_status_cache = (0, False)
+        mail_domain_status_cache.pop(domain_name, None)
+        logging.getLogger('ticket-audit').info('mail DNS configured actor=%s domain=%s check=%s', context['username'], domain_name, check_id)
+        return mailbox_settings(mailbox_id, request, refresh=True)
+    except ValueError as exc:
+        allowed = {'DNS_CREDENTIALS_MISSING', 'DNS_CONFLICTING_RECORDS', 'DNS_PROVIDER_NOT_CONFIGURED', 'DKIM_KEYS_UNAVAILABLE', 'DNS_PROVIDER_REQUEST_FAILED'}
+        raise HTTPException(409, detail={'error': str(exc) if str(exc) in allowed else 'DNS_CONFIGURATION_FAILED'})
+    except HTTPException:
+        raise
+    except Exception:
+        logging.getLogger('ticket-audit').warning('mail DNS configuration failed domain=%s check=%s', domain_name, check_id)
+        raise HTTPException(502, detail={'error': 'DNS_CONFIGURATION_FAILED'})
+    finally:
+        repair_lock.release()
+
+
 @app.get("/api/mailboxes/{mailbox_id}/settings")
 def mailbox_settings(mailbox_id: str, request: Request, refresh: bool = False):
     context = current_context(request)
@@ -1748,6 +1805,40 @@ def admin_mailboxes(request: Request):
             "workspace_name": context["workspace_name"], "tags": mailbox_tags_for_workspace(context["workspace_id"])}
 
 
+@app.post("/api/admin/mailboxes/{mailbox_id}/verify")
+def verify_hosted_mailbox(mailbox_id: str, request: Request):
+    from mail_worker import verify_hosted_logins
+
+    context = mailbox_admin_write(request)
+    with db() as conn:
+        row = conn.execute("""SELECT m.email, s.mailbox_id AS cursor_id FROM mailboxes m
+            JOIN managed_stalwart_mailboxes a ON a.id=m.id AND a.mailbox_email=m.email
+                AND a.workspace_id=m.workspace_id AND a.enabled=1
+            LEFT JOIN mailbox_sync s ON s.mailbox_id=m.id
+            WHERE m.id=? AND m.id GLOB 'managed-stalwart-inbox-*' AND m.enabled=1 AND m.workspace_id=?""",
+            (mailbox_id, context["workspace_id"])).fetchone()
+    if not row:
+        raise HTTPException(404, detail={"error": "MAILBOX_NOT_FOUND"})
+    cfg = mailbox_runtime_configs().get(mailbox_id)
+    if not cfg or cfg.get("provider") != "stalwart" or cfg.get("workspace_id") != context["workspace_id"] or cfg["email"] != row["email"]:
+        raise HTTPException(503, detail={"error": "MAILBOX_CONFIG_PENDING"})
+    checks = verify_hosted_logins(row["email"], cfg["password"])
+    checks["worker"] = bool(row["cursor_id"] and worker and worker.thread and worker.thread.is_alive())
+    domain = row["email"].rsplit("@", 1)[1]
+    try:
+        item = next((d for d in map(public_stalwart_domain, stalwart_list("Domain")) if d["name"] == domain), None)
+        if item:
+            status = domain_mail_status(item, checks["imap"] and checks["smtp"], force=True)
+            checks.update({c["id"]: c["passed"] for c in status["checks"] if c["id"] != "tls"})
+        else:
+            checks["bound"] = False
+    except HTTPException:
+        checks["catalog"] = False
+    logging.getLogger("ticket-audit").info("mailbox verified actor=%s mailbox=%s ready=%s",
+                                           context["username"], mailbox_id, all(checks.values()))
+    return {"ok": True, "ready": all(checks.values()), "checks": checks}
+
+
 @app.post("/api/admin/mailboxes/{mailbox_id}/secret")
 def admin_mailbox_secret(mailbox_id: str, request: Request):
     context = mailbox_admin_write(request)
@@ -1849,6 +1940,10 @@ def create_mail_service_mailbox(payload: MailServiceMailboxIn, request: Request)
     domain_record = next((x for x in domains if str(x.get("name", "")).lower() == domain), None)
     if not domain_record or domain_record.get("isEnabled") is False:
         raise HTTPException(404, detail={"error": "DOMAIN_NOT_FOUND"})
+    if not payload.password.isascii() or not payload.password.isprintable() or not payload.password.strip():
+        raise HTTPException(422, detail={"error": "INVALID_MAILBOX_PASSWORD"})
+    if payload.receive_new_mail and not mail2_primary_mx(dns_short(domain, "MX")):
+        raise HTTPException(409, detail={"error": "MAILBOX_MX_NOT_READY"})
     if any(public_stalwart_account(x)["email"] == email_address for x in stalwart_list("Account")):
         raise HTTPException(409, detail={"error": "MAILBOX_EXISTS"})
     with db() as conn:
@@ -1880,7 +1975,7 @@ def create_mail_service_mailbox(payload: MailServiceMailboxIn, request: Request)
     logging.getLogger("ticket-audit").info("mailbox created actor=%s mailbox=%s account=%s workspace=%s ip=%s",
         context["username"], email_address, account_id, payload.workspace_id,
         request.client.host if request.client else "unknown")
-    return {"ok": True, "mailbox": {"id": account_id, "email": email_address, "ticket_connected": True}}
+    return {"ok": True, "mailbox": {"id": account_id, "mailbox_id": mailbox_id, "email": email_address, "ticket_connected": True}}
 
 
 @app.post("/api/ai/translate")

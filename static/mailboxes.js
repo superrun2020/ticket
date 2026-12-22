@@ -11,6 +11,9 @@ const errors = {
   MAILBOX_EXISTS: '邮箱已存在，请检查地址或联系管理员。',
   DOMAIN_NOT_FOUND: '该域名不可用，请重新选择。',
   INVALID_MAILBOX_USERNAME: '请使用字母或数字开头和结尾，中间可包含 . _ + -。',
+  MAILBOX_MX_NOT_READY: '该域名的首选 MX 未指向 mail2.willech.com，或 DNS 暂不可用。未创建邮箱，请核对后重试或更换域名。',
+  INVALID_MAILBOX_PASSWORD: '请使用至少 8 位英文、数字或半角符号作为邮箱密码。',
+  MAILBOX_CONFIG_PENDING: '工单暂未加载该邮箱配置，请稍后重新检查。',
   INVALID_MAILBOX_INPUT: '请核对邮箱地址、名称及密码长度。',
   MAILBOX_SECRET_UNAVAILABLE: '服务端尚未配置凭据加密，请联系管理员。',
   FEISHU_MAIL_VERIFY_FAILED: '验证未通过。请确认已在飞书邮箱开启第三方客户端，检查邮箱地址、专用密码和网络连接。',
@@ -59,6 +62,25 @@ function copyButton(label, getValue) {
   return button;
 }
 
+const checks = new Map();
+const checkNames = {imap: 'IMAP 收信登录', smtp: 'SMTP 发信登录', worker: '工单同步',
+  bound: '域名绑定', mx: 'MX', spf: 'SPF', dkim: 'DKIM', dmarc: 'DMARC', catalog: '域名信息'};
+
+async function verify(id) {
+  if (checks.get(id)?.pending) return;
+  checks.set(id, {pending: true, text: '正在检查收发登录、工单同步和域名配置…'});
+  render();
+  try {
+    const {ready, checks: result} = await api('/api/admin/mailboxes/' + encodeURIComponent(id) + '/verify', {});
+    const failed = Object.keys(result).filter(k => !result[k]).map(k => checkNames[k] || k);
+    checks.set(id, {ready, text: ready ? 'IMAP、SMTP 登录、工单同步和域名检查均通过。'
+      : '待处理项目：' + failed.join('、') + '。请检查账户和域名设置后重试。'});
+  } catch (error) {
+    checks.set(id, {text: errors[error.message] || '暂时无法验证收发，请稍后重新检查，无需重复创建。'});
+  }
+  render();
+}
+
 function row(mailbox) {
   const {email, name, mailbox_tag, enabled, config, provider, id} = mailbox;
   const item = element('article', '', 'row');
@@ -81,6 +103,14 @@ function row(mailbox) {
       const result = await api('/api/admin/mailboxes/' + encodeURIComponent(id) + '/secret', {});
       return result.password;
     }));
+  }
+  if (enabled && id.startsWith('managed-stalwart-inbox-')) {
+    const check = checks.get(id);
+    const button = element('button', check?.pending ? '检查中…' : '检查收发');
+    button.disabled = !!check?.pending;
+    button.onclick = () => verify(id);
+    actions.append(button);
+    if (check) identity.append(element('p', check.text, check.pending ? '' : check.ready ? 'pass' : 'warn'));
   }
   item.append(identity, element('span', enabled ? '已启用' : '已停用', enabled ? 'badge' : 'badge off'), actions);
   return item;
@@ -128,7 +158,7 @@ async function openEditor(isFeishu) {
   $('#formTitle').textContent = binding ? '绑定飞书邮箱' : '新建邮箱';
   $('#hint').textContent = data.workspace_name + ' · ' + (binding
     ? '在飞书邮箱设置中开启第三方客户端并生成专用密码。仅接收绑定后的新邮件，不导入历史邮件。'
-    : '在已启用的邮件域名下创建邮箱，新邮件将进入当前工作区。');
+    : '创建前检查域名收信路由，创建后自动验证收发登录。新邮件将进入当前工作区。');
   $('#hosted').hidden = $('#username').disabled = $('#domain').disabled = binding;
   $('#external').hidden = $('#email').disabled = !binding;
   $('#tag').replaceChildren(...data.tags.map(tag => new Option(tag, tag, false, tag === '未分类')));
@@ -168,7 +198,9 @@ $('#editor').onsubmit = async event => {
     dialog.close();
     $('#search').value = result.mailbox.email;
     $('#filter').value = '';
-    await load(result.mailbox.email + (binding ? ' 已绑定。' : ' 已创建。'));
+    const hostedId = !binding && result.mailbox.mailbox_id;
+    await load(result.mailbox.email + (binding ? ' 已绑定，IMAP 和 SMTP 登录验证通过。' : ' 已创建。'));
+    if (hostedId && data) void verify(hostedId);
   } catch (error) {
     $('#formStatus').textContent = errors[error.message] || '未能确认操作结果，请刷新列表核对后再试。';
   } finally {

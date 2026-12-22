@@ -23,3 +23,7 @@ await fetch('/api/admin/feishu-mailboxes', {
 ```
 
 发布前备份应用和 SQLite，检查生产环境与 main 的差异。启动时幂等追加 managed_feishu_mailboxes 表。回滚时恢复上一版应用文件，保留数据库、凭据表和同步游标。旧版本停止加载新绑定的飞书邮箱。
+
+## 新建邮箱的收发检查
+
+新页面只在首选 MX 指向 Mail2 时创建账号，不自动修改 DNS。创建结果中的 `mailbox.mailbox_id` 为工单邮箱 ID，`mailbox.id` 为服务端账号 ID。创建后调用 `POST /api/admin/mailboxes/{mailbox_id}/verify`，管理员也可在相应邮箱行点击「检查收发」。接口仅允许当前工作区已启用的新建 Mail2 邮箱。返回 `ready` 和分项 `checks`，检查 IMAP 只读打开收件箱、SMTP 登录、工单配置和同步线程、域名及 MX、SPF、DKIM、DMARC。不发送测试邮件。验证未通过时保留账号和游标，处理提示项后重新检查，勿重复创建。登录成功不代表外部邮件已送达。

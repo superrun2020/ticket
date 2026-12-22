@@ -64,7 +64,7 @@
         $('#mailboxSettingsCheckedAt').textContent = readiness.checked_at ? `检测时间：${readiness.checked_at}` : '暂无检测时间';
         const recordGroup = (label, values) => `<section class="mailbox-dns-record"><h3>${label}</h3>${values.length ? values.map((value) => `<code>${esc(value)}</code>`).join('') : '<small>未检测到记录</small>'}</section>`;
         const dkim = (dns.dkim || []).flatMap((item) => (item.records || []).map((record) => `${item.selector}: ${record}`));
-        const checks = (readiness.checks || []).map((check) => `<div class="domain-check ${check.passed ? 'passed' : 'pending'}"><span>${check.passed ? '✓' : '!'}</span><div><b>${esc(check.name)}</b><small>${esc(check.detail)}</small></div><em>${check.passed ? '已通过' : '待检查'}</em></div>`).join('');
+        const checks = (readiness.checks || []).map((check) => `<div class="domain-check ${check.passed ? 'passed' : 'pending'}"><span>${check.passed ? '✓' : '!'}</span><div><b>${esc(check.name)}</b><small>${esc(check.detail)}</small>${!check.passed && state.session?.user.is_admin ? `<button type="button" class="tool-button" data-configure-check="${esc(check.id)}">${check.id === 'tls' ? '重新检查连接' : '自动配置'}</button>` : ''}</div><em>${check.passed ? '已通过' : '待检查'}</em></div>`).join('');
         content.innerHTML = `<div class="mailbox-settings-overview">
           <section><span>工单邮箱</span><b>${esc(mailbox.email || '')}</b><small>${esc(mailbox.name || '')}${mailbox.mailbox_tag ? ` · ${esc(mailbox.mailbox_tag)}` : ''}</small></section>
           <section><span>邮箱账户</span><b class="${data.service_account?.enabled ? 'text-ready' : 'text-pending'}">${data.service_account?.enabled ? '已启用' : data.service_account?.exists ? '已停用' : '未关联 Mail2'}</b><small>${data.service_account?.synced_at ? `同步于 ${esc(data.service_account.synced_at)}` : '账户状态来自 Mail2 同步信息'}</small></section>
@@ -77,6 +77,37 @@
         settingsError(error.message === 'REQUEST_TIMEOUT' ? '检测超时，请稍后重新检测。' : '请求失败或当前账户无权查看此邮箱。');
       }
     }
+
+    $('#mailboxSettingsContent').addEventListener('click', async (event) => {
+      const button = event.target.closest('[data-configure-check]');
+      if (!button || button.disabled) return;
+      const mailboxId = settingsMailboxId;
+      const checkId = button.dataset.configureCheck;
+      button.disabled = true;
+      button.textContent = '正在配置并检测…';
+      try {
+        const result = await api(`/api/mailboxes/${encodeURIComponent(mailboxId)}/checks/${encodeURIComponent(checkId)}/configure`, {method: 'POST', timeoutMs: 120000});
+        if (settingsMailboxId !== mailboxId) return;
+        await loadSettings(mailboxId, true);
+        const check = result.domain?.readiness?.checks?.find(item => item.id === checkId);
+        $('#mailboxSettingsCheckedAt').textContent = check?.passed ? '配置检测已通过' : checkId === 'tls' ? '连接检测尚未通过，需要检查邮件服务器 TLS 服务' : '配置已提交，等待 DNS 生效后请重新检测';
+        statusMailboxId = '';
+        void syncHeaderStatus();
+      } catch (error) {
+        if (settingsMailboxId !== mailboxId) return;
+        const errors = {
+          DNS_PROVIDER_NOT_CONFIGURED: '此域名的 DNS 服务商尚未接入自动配置',
+          DNS_CREDENTIALS_MISSING: '服务器尚未配置 DNS 管理凭据',
+          DNS_CONFLICTING_RECORDS: '存在冲突的 DNS 记录，需要管理员处理',
+          DNS_CONFIG_BUSY: '其他配置正在执行，请稍后重试',
+          DKIM_KEYS_UNAVAILABLE: '邮件服务器尚未生成 DKIM 公钥',
+          REQUEST_TIMEOUT: '请求超时，请重新检测配置状态',
+        };
+        $('#mailboxSettingsCheckedAt').textContent = Object.entries(errors).find(([code]) => error.message.includes(code))?.[1] || '配置失败，请重新检测后重试';
+        button.disabled = false;
+        button.textContent = checkId === 'tls' ? '重新检查连接' : '自动配置';
+      }
+    });
 
     async function syncHeaderStatus() {
       const tools = $('#mailboxTopTools');

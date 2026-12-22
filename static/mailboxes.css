@@ -30,6 +30,8 @@ section{margin-top:22px;border:1px solid var(--line);background:#fff;border-radi
 .identity{flex:1;min-width:0;overflow-wrap:anywhere}
 .identity a,.identity strong{font-size:15px;font-weight:600;color:#2c3047}
 .identity p,small,#hint{color:#747b91;font-size:13px;margin-top:4px}
+.identity .pass{color:#217558}
+.identity .warn{color:#a44914}
 .badge{color:#217558;background:#eaf8f1;border-radius:20px;padding:4px 11px;font-size:12px}
 .off{background:#f0f1f6;color:#686e82}
 .row button{font-size:13px;min-height:34px;padding:6px 10px}

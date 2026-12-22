@@ -112,6 +112,13 @@ class MailboxAdminTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM tickets WHERE mailbox_id=?", (cfg["id"],)).fetchone()[0], 1)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0)
 
+    def test_mx_preference(self):
+        self.assertTrue(app.mail2_primary_mx(["10 MAIL2.WILLECH.COM.", "20 backup.example.com."]))
+        for records in [[], ["10 mail2.willech.com.invalid."], ["0 ."],
+                        ["5 other.example.com.", "10 mail2.willech.com."],
+                        ["10 other.example.com.", "10 mail2.willech.com."]]:
+            self.assertFalse(app.mail2_primary_mx(records))
+
     def test_create_hosted_mailbox_then_reject_duplicate_and_wrong_workspace(self):
         payload = dict(username="finance", domain="example.com", display_name="Finance", receive_new_mail=True,
                        password=secrets.token_urlsafe(), workspace_id="geekforest", mailbox_tag="未分类")
@@ -123,8 +130,52 @@ class MailboxAdminTests(unittest.TestCase):
             self.assertEqual(self.client.get("/api/admin/mailbox-domains").json()["domains"], ["example.com"])
             self.assertEqual(self.client.post(path, json={**payload,"workspace_id":"eddy-personal"}).status_code, 403)
             self.assertEqual(self.client.post(path, json={**payload,"domain":"off.example.com"}).status_code, 404)
-            self.assertEqual(self.client.post(path, json=payload).status_code, 200)
+            with patch.object(app, "dns_short", return_value=[]):
+                self.assertEqual(self.client.post(path, json=payload).json()["detail"]["error"], "MAILBOX_MX_NOT_READY")
+                create.assert_not_called()
+            with patch.object(app, "dns_short", return_value=["10 mail2.willech.com."]):
+                result = self.client.post(path, json=payload)
+                self.assertEqual(result.status_code, 200)
+                mid = result.json()["mailbox"]["mailbox_id"]
+                self.assertNotIn(payload["password"], result.text)
             self.assertEqual(self.client.post(path, json=payload).status_code, 409)
             create.assert_called_once()
         cfg, = mail_worker.load_configs(self.root)
         self.assertEqual((cfg["email"], cfg["workspace_id"]), ("finance@example.com","geekforest"))
+
+        url = f"/api/admin/mailboxes/{mid}/verify"
+        with patch.object(mail_worker.imaplib, "IMAP4_SSL") as imap, patch.object(mail_worker.smtplib, "SMTP_SSL") as smtp, \
+             patch.object(app, "worker") as worker, patch.object(app, "stalwart_list", return_value=domains), \
+             patch.object(app, "domain_mail_status") as dns:
+            self.login("eddy-personal")
+            self.assertEqual(self.client.post(url).status_code, 404)
+            self.login("geekforest")
+            self.assertEqual(self.client.post(url, headers={"Origin": "https://other.invalid"}).status_code, 403)
+            imap.assert_not_called()
+            worker.thread.is_alive.return_value = True
+            dns.return_value = {"checks":[{"id":"mx","passed":True}]}
+            client = imap.return_value.__enter__.return_value
+            client.select.return_value = ("OK", [b"0"])
+            relay = smtp.return_value.__enter__.return_value
+            self.assertTrue(self.client.post(url).json()["ready"])
+            client.select.assert_called_once_with("INBOX", readonly=True)
+            relay.login.assert_called_once()
+            relay.send_message.assert_not_called()
+            relay.login.side_effect = mail_worker.smtplib.SMTPAuthenticationError(535, payload["password"].encode())
+            dns.return_value = {"checks":[{"id":"dkim","passed":False}]}
+            response = self.client.post(url)
+            self.assertNotIn(payload["password"], response.text)
+            self.assertFalse(response.json()["ready"])
+            self.assertFalse(response.json()["checks"]["smtp"])
+            self.assertFalse(response.json()["checks"]["dkim"])
+        worker = mail_worker.MailWorker(self.root, app.db, app.receive_mail)
+        with patch.object(mail_worker.imaplib, "IMAP4_SSL") as imap:
+            imap.return_value.uid.side_effect = [("OK", [b"1"]), ("OK", [(b"1", b"From: User <sender@example.com>\r\nSubject: Example\r\n\r\nHello")])]
+            worker.sync_mailbox(cfg)
+        with app.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM tickets WHERE mailbox_id=?", (mid,)).fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0)
+            conn.execute("UPDATE mailboxes SET enabled=0 WHERE id=?", (mid,))
+        worker._sync_config([cfg])
+        self.assertFalse(mail_worker.load_configs(self.root))
+        self.assertEqual(self.client.post(url).status_code, 404)

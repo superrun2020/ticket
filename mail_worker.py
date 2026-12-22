@@ -15,6 +15,7 @@ import sqlite3
 import ssl
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.header import decode_header
 from email.message import EmailMessage
@@ -247,6 +248,26 @@ FEISHU_IMAP = "imap.feishu.cn"
 FEISHU_SMTP = "smtp.feishu.cn"
 
 
+def verify_hosted_logins(address: str, password: str) -> dict[str, bool]:
+    """Only use the configured Mail2 host. Do not fetch messages or submit mail."""
+    host = os.getenv("STALWART_MAIL_HOST", "mail2.willech.com")
+    tls = ssl.create_default_context()
+    checks = {"imap": False, "smtp": False}
+    try:
+        with imaplib.IMAP4_SSL(host, 993, ssl_context=tls, timeout=8) as client:
+            client.login(address, password)
+            checks["imap"] = client.select("INBOX", readonly=True)[0] == "OK"
+    except (OSError, imaplib.IMAP4.error, ValueError):
+        pass
+    try:
+        with smtplib.SMTP_SSL(host, 465, context=tls, timeout=8) as smtp:
+            smtp.login(address, password)
+            checks["smtp"] = True
+    except (OSError, smtplib.SMTPException, ValueError):
+        pass
+    return checks
+
+
 def verify_feishu_mailbox(address: str, password: str) -> int:
     """Verify both logins without sending mail or fetching historical messages."""
     tls = ssl.create_default_context()
@@ -333,7 +354,11 @@ def _managed_stalwart_configs(root: Path, *, inbox_only: bool = False) -> list[d
     conn.row_factory = sqlite3.Row
     try:
         rows = list(conn.execute("""SELECT id,display_name,mailbox_email,password_ciphertext,mailbox_tag,workspace_id
-            FROM managed_stalwart_mailboxes WHERE enabled=1 AND (?=0 OR id GLOB 'managed-stalwart-inbox-*')""", (int(inbox_only),)))
+            FROM managed_stalwart_mailboxes AS ms WHERE enabled=1
+            AND (ms.id NOT GLOB 'managed-stalwart-inbox-*' OR EXISTS (
+                SELECT 1 FROM mailboxes m WHERE m.id=ms.id AND m.enabled=1
+                    AND m.workspace_id=ms.workspace_id AND m.email=ms.mailbox_email))
+            AND (?=0 OR id GLOB 'managed-stalwart-inbox-*')""", (int(inbox_only),)))
     except sqlite3.OperationalError:
         return []
     finally:
@@ -425,6 +450,7 @@ class MailWorker:
         self.last_project_mail_service_sync = 0.0
         self.mailbox_locks = {}
         self.mailbox_locks_guard = threading.Lock()
+        self.provision_thread = None
 
     def sync_mailbox(self, cfg, send=False):
         with self.mailbox_locks_guard:
@@ -437,6 +463,15 @@ class MailWorker:
                 self._send_box(cfg)
         finally:
             lock.release()
+
+    def _poll_mailbox(self, cfg):
+        try:
+            self.sync_mailbox(cfg, send=True)
+        except Exception:
+            if cfg.get('provider') == 'feishu' or cfg['id'].startswith('managed-stalwart-inbox-'):
+                log.warning('mailbox cycle failed for %s', cfg['id'])
+            else:
+                log.exception('mailbox cycle failed for %s', cfg.get('id'))
 
     def start(self):
         if os.getenv("TICKET_MAIL_WORKER", "1") == "0" or self.thread:
@@ -452,7 +487,9 @@ class MailWorker:
     def _loop(self):
         while not self.stop_event.is_set():
             try:
-                self._sync_project_mail_service_if_due()
+                if self.provision_thread is None or not self.provision_thread.is_alive():
+                    self.provision_thread = threading.Thread(target=self._sync_project_mail_service_if_due, daemon=True)
+                    self.provision_thread.start()
                 configs = load_configs(self.root)
                 self._sync_config(configs)
                 per_cycle = max(1, int(os.getenv("TICKET_MAILBOXES_PER_CYCLE", "5")))
@@ -462,14 +499,8 @@ class MailWorker:
                     self.config_cursor = (start + per_cycle) % len(configs)
                 else:
                     selected = configs
-                for cfg in selected:
-                    try:
-                        self.sync_mailbox(cfg, send=True)
-                    except Exception:
-                        if cfg.get("provider") == "feishu":
-                            log.warning("Feishu mailbox cycle failed for %s", cfg["id"])
-                        else:
-                            log.exception("mailbox cycle failed for %s", cfg.get("id"))
+                with ThreadPoolExecutor(max_workers=8) as executor:
+                    list(executor.map(self._poll_mailbox, selected))
                 try:
                     from app import classify_pending_tickets
                     classified = classify_pending_tickets(int(os.getenv("TICKET_AI_CLASSIFY_BATCH", "5")))
@@ -511,7 +542,7 @@ class MailWorker:
         from app import now
         with self.db() as conn:
             for cfg in configs:
-                if cfg.get("provider") == "feishu":
+                if cfg.get("provider") == "feishu" or cfg["id"].startswith("managed-stalwart-inbox-"):
                     continue  # Local binding already owns the mailbox and cursor. Never re-enable a stale record.
                 identity = " ".join(str(cfg.get(key, "")) for key in ("id", "name", "email")).lower()
                 mailbox_tag = "NOC-ASN邮箱" if "noc" in identity else cfg.get("mailbox_tag", "未分类")
@@ -650,7 +681,7 @@ class MailWorker:
             smtp_user = cfg.get("smtp_username", cfg.get("username", cfg["email"]))
             smtp_password = self._password(cfg)
             sender_candidate = (os.getenv("TICKET_SMTP_FROM") or smtp_user or cfg.get("username") or cfg["email"]).strip()
-            if cfg.get("provider") == "feishu":
+            if cfg.get("provider") == "feishu" or cfg["id"].startswith("managed-stalwart-inbox-"):
                 sender_candidate = cfg["email"]
             sender = sender_candidate if "@" in sender_candidate else cfg["email"]
             to_emails = [x.strip() for x in (row["to_emails"] or row["to_email"] or "").split(",") if x.strip()]
@@ -702,7 +733,7 @@ class MailWorker:
                     if row["message_id"]:
                         conn.execute("UPDATE messages SET delivery_status='sent',sent_at=?,internet_message_id=?,delivery_error=NULL WHERE id=?", (sent_at, message_id, row["message_id"]))
             except Exception as exc:
-                error_text = type(exc).__name__ if cfg.get("provider") == "feishu" else str(exc)[:500]
+                error_text = type(exc).__name__ if cfg.get("provider") == "feishu" or cfg["id"].startswith("managed-stalwart-inbox-") else str(exc)[:500]
                 log.warning("send failed for %s: %s", row["id"], error_text)
                 failed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 with self.db() as conn:
