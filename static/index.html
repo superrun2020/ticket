@@ -5,7 +5,7 @@
   <title>GeekForest Mail · 企业邮件</title><link rel="icon" href="/static/favicon.ico"><link rel="apple-touch-icon" href="/static/apple-touch-icon.png"><link rel="stylesheet" href="/static/styles.css"><link rel="stylesheet" href="/static/overrides.css?v=20261021-mail-client-1"><link rel="stylesheet" href="/static/settings.css?v=20261111-mailbox-layout-1"><link rel="stylesheet" href="/static/scrollfix.css"><link rel="stylesheet" href="/static/workspaces.css?v=20260831-workspace-create-1"><link rel="stylesheet" href="/static/tags.css"><link rel="stylesheet" href="/static/branding.css?v=20260830-ticket-labels-1"><link rel="stylesheet" href="/static/label-picker.css?v=20260830-2"><link rel="stylesheet" href="/static/translate-button.css?v=20260828-14">
   <link rel="stylesheet" href="/static/mobile.css?v=20261015-1">
   <link rel="stylesheet" href="/static/feishu.css?v=20261015-1">
-  <link rel="stylesheet" href="/static/mail-client.css?v=20261021-mail-client-3">
+  <link rel="stylesheet" href="/static/mail-client.css?v=20261222-topnav-1">
 </head>
 <body>
   <div class="mobile-bar" id="mobileBar"><button type="button" id="mobileMenu" aria-controls="mainNavigation" aria-expanded="false">☰ 导航</button><button type="button" id="mobileBack" hidden>← 返回列表</button><button type="button" id="mobileResume" hidden>继续编辑 →</button></div>
@@ -30,19 +30,50 @@
       <button class="nav-item workflow-nav" data-status="open"><span>◉</span>待处理 <b id="openCount">0</b></button>
       <button class="nav-item workflow-nav" data-status="pending"><span>◷</span>等待回复 <b id="pendingCount">0</b></button>
       <button class="nav-item workflow-nav" data-status="resolved"><span>✓</span>已解决 <b id="resolvedCount">0</b></button>
-      <button class="nav-item admin-entry" id="userAdminNav" hidden><span>♧</span>用户与工作区</button>
-      <button class="nav-item admin-entry" id="googleMailboxNav" hidden><span>G</span>Google 邮箱</button>
-      <button class="nav-item admin-entry" id="mailboxAdminNav" hidden><span>✉</span>邮箱管理</button>
-      <button class="nav-item admin-entry" id="mailServiceNav" hidden><span>@</span>邮件、域名与邮箱设置</button>
-      <button class="nav-item admin-entry" id="telegramNav" hidden><span>◉</span>Telegram 接入</button>
-      <button class="nav-item" id="feishuSettings" type="button">飞书绑定与通知</button>
       <p class="nav-title">标签</p><div id="tagNav"></div>
     </nav>
     <button class="profile" id="logoutButton" title="退出登录"><div class="avatar" id="profileAvatar">O</div><div><strong id="profileName">Oliver</strong><small id="profileRole">管理员</small></div><span>退出</span></button>
   </aside>
   <main>
-    <header><div class="header-title"><h1>收件箱</h1><p>统一收件箱 · 邮件、附件与回复集中处理</p></div><div class="header-actions"><div class="header-work-actions"><div class="refresh-tools"><button class="tool-button" id="refreshTickets" type="button">刷新工单列表</button><small id="refreshStatus" role="status">尚未刷新</small></div><label class="alert-toggle"><input id="mailSoundToggle" type="checkbox"> 新邮件声音</label><button class="tool-button" id="notificationPermission" type="button">开启浏览器通知</button><div class="mail-metrics"><span>待处理 <b id="unprocessedMetric">0</b></span><span>未读邮件 <b id="unreadMetric">0</b></span></div><label class="search">⌕ <input id="search" placeholder="搜索发件人、主题或邮件内容…"></label></div><div class="header-utility-actions"><div class="mailbox-top-tools" id="mailboxTopTools" hidden><span class="mailbox-state-pill unknown" id="mailboxDnsStatus">DNS 检查中</span><span class="mailbox-state-pill unknown" id="mailboxMxStatus">MX 检查中</span><button class="icon-btn" id="mailboxSettingsButton" type="button" title="当前邮箱的 DNS 与 MX 设置" aria-label="当前邮箱的 DNS 与 MX 设置">⚙</button></div><button class="icon-btn" id="mailboxSearchButton" type="button" title="搜索邮箱" aria-label="搜索邮箱">⌕</button><button class="icon-btn" id="mailboxTagsButton" title="邮箱标签管理">🏷</button><button class="icon-btn" id="aiSettingsButton" title="AI 设置">⚙</button><button class="icon-btn" id="userAdminButton" title="账户管理">♧</button></div></div></header>
-    <div class="mode-bar" aria-label="工作模式"><span class="mode-bar-label">工作模式</span><div class="display-mode-switcher" id="displayModeSwitcher" aria-label="选择工作模式"><button type="button" data-display-mode="mail">邮件模式</button><button type="button" data-display-mode="ticket">工单模式</button></div><span class="mode-bar-hint">可随时切换查看方式</span></div>
+    <header class="inbox-header">
+      <div class="header-title"><h1>收件箱</h1><p>统一收件箱 · 邮件、附件与回复集中处理</p></div>
+      <div class="top-navigation">
+        <button id="topMenuToggle" type="button" aria-expanded="false" aria-controls="topMenu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg>功能菜单<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+        <nav id="topMenu" aria-label="邮箱与工作区设置">
+          <div class="top-group">
+            <button type="button" id="mailboxAdminNav" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3z M3 6l9 7 9-7"/></svg>邮箱管理</button>
+            <button type="button" id="googleMailboxNav" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7a9 9 0 1 0 1 7v-2h-9"/></svg>Google 邮箱</button>
+            <button type="button" id="mailServiceNav" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M2 12h20 M12 2c-5 5-5 15 0 20 5-5 5-15 0-20"/></svg>邮件、域名与邮箱设置</button>
+          </div>
+          <div class="top-group">
+            <button type="button" id="telegramNav" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 10l20-8-7 20-4-9z M11 13L22 2"/></svg>Telegram 接入</button>
+            <button type="button" id="feishuSettings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9a6 6 0 0 1 12 0c0 5 2 6 3 8H3c1-2 3-3 3-8 M10 21h4"/></svg>飞书绑定与通知</button>
+          </div>
+          <div class="top-group">
+            <button type="button" id="userAdminNav" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2 M14 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0 M18 4a4 4 0 0 1 0 7 M19 15q3 1 3 6"/></svg>用户与工作区</button>
+          </div>
+        </nav>
+      </div>
+      <div class="header-actions">
+        <label class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6"/></svg><input id="search" aria-label="搜索邮件" placeholder="搜索发件人、主题或邮件内容…"></label>
+        <button class="tool-button" id="refreshTickets" type="button">刷新工单列表</button>
+        <div class="header-utility-actions">
+          <div class="mailbox-top-tools" id="mailboxTopTools" hidden>
+            <span class="mailbox-state-pill unknown" id="mailboxDnsStatus">DNS 检查中</span>
+            <span class="mailbox-state-pill unknown" id="mailboxMxStatus">MX 检查中</span>
+            <button class="icon-btn" id="mailboxSettingsButton" type="button" title="当前邮箱的 DNS 与 MX 设置" aria-label="当前邮箱的 DNS 与 MX 设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h4m4 0h10 M3 12h11m4 0h3 M3 18h4m4 0h10 M11 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M18 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M11 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg></button>
+          </div>
+          <button class="icon-btn" id="mailboxSearchButton" type="button" title="搜索邮箱" aria-label="搜索邮箱"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 14l4-10h12l4 10v6H2z M2 14h6l2 3h4l2-3h6"/></svg></button>
+          <button class="icon-btn" id="mailboxTagsButton" type="button" title="邮箱标签管理" aria-label="邮箱标签管理"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h9l10 10-9 9L3 12z M8 8h.1"/></svg></button>
+          <button class="icon-btn" id="aiSettingsButton" type="button" title="AI 设置" aria-label="AI 设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3l2.2 6.8L19 12l-6.8 2.2L10 21l-2.2-6.8L1 12l6.8-2.2z M19 2v6 M16 5h6"/></svg></button>
+        </div>
+        <div class="header-alerts">
+          <label class="alert-toggle"><input id="mailSoundToggle" type="checkbox"> 新邮件声音</label>
+          <button class="tool-button" id="notificationPermission" type="button">开启浏览器通知</button>
+        </div>
+      </div>
+    </header>
+    <div class="mode-bar" aria-label="工作模式"><span class="mode-bar-label">工作模式</span><div class="display-mode-switcher" id="displayModeSwitcher" aria-label="选择工作模式"><button type="button" data-display-mode="mail">邮件模式</button><button type="button" data-display-mode="ticket">工单模式</button></div><div class="mail-metrics"><span>待处理 <b id="unprocessedMetric">0</b></span><span>未读邮件 <b id="unreadMetric">0</b></span></div><div class="refresh-tools"><small id="refreshStatus" role="status">尚未刷新</small></div></div>
     <section class="toolbar"><div class="tabs"><button class="selected" data-view="all">全部</button><button data-view="mine">我的工单</button><button data-view="unassigned">未分配</button></div><div class="category-chips" id="categoryChips" aria-label="AI 标签"></div><div><select class="filter" id="sortFilter" aria-label="排序"><option value="latest">⇅ 最新动态</option><option value="oldest">⇅ 最早动态</option><option value="priority">↑ 优先级</option></select><select class="filter" id="priorityFilter" aria-label="优先级筛选"><option value="all">☷ 全部优先级</option><option value="urgent">紧急</option><option value="high">高优先级</option><option value="normal">普通</option></select></div></section>
     <section class="workspace">
       <div class="ticket-list" id="ticketList"><div class="loading">正在载入工单…</div></div>
@@ -70,7 +101,7 @@
   <dialog id="mailServiceDialog" class="settings-dialog mail-service-dialog"><div class="mail-service-shell"><div class="settings-head"><div><small>MAIL2 ADMIN</small><h2>邮件、域名与邮箱设置</h2><p>统一管理 Mail2 邮件服务，并查看工单接入状态。</p></div><button type="button" class="dialog-close" id="closeMailService">×</button></div><div class="mail-service-toolbar"><div id="mailServiceHealth" class="service-health"></div><button type="button" class="tool-button" id="openAiFromSettings">AI 设置</button><button type="button" class="tool-button" id="syncMailService">同步 Mail2</button></div><div class="mail-service-tabs"><button type="button" class="active" data-mail-service-tab="mailboxes">邮箱</button><button type="button" data-mail-service-tab="domains">域名</button><button type="button" data-mail-service-tab="create-mailbox">新增邮箱</button><button type="button" data-mail-service-tab="create-domain">新增域名</button></div><div id="mailServiceContent" class="mail-service-content"></div></div></dialog>
   <dialog id="mailboxSearchDialog" class="settings-dialog mailbox-search-dialog" aria-labelledby="mailboxSearchTitle"><div class="mail-service-shell"><div class="settings-head"><div><small>MAILBOX LOOKUP</small><h2 id="mailboxSearchTitle">搜索邮箱</h2><p>仅搜索当前工作区且你有权访问的邮箱。</p></div><button type="button" class="dialog-close" id="closeMailboxSearch" aria-label="关闭邮箱搜索">×</button></div><label class="mailbox-search-field">邮箱地址、名称或标签<input id="mailboxSearchInput" type="search" autocomplete="off" placeholder="例如 ticket_d001@domain.com"></label><div id="mailboxSearchResults" class="mailbox-search-results"></div></div></dialog>
   <dialog id="mailboxSettingsDialog" class="settings-dialog mailbox-settings-dialog" aria-labelledby="mailboxSettingsTitle"><div class="mail-service-shell"><div class="settings-head"><div><small>MAILBOX & DNS</small><h2 id="mailboxSettingsTitle">邮箱设置</h2><p id="mailboxSettingsSubtitle">查看邮箱接入、DNS 与 MX 状态。</p></div><div class="mailbox-settings-head-actions"><span class="mailbox-state-pill unknown" id="mailboxSettingsDnsPill">DNS 检查中</span><span class="mailbox-state-pill unknown" id="mailboxSettingsMxPill">MX 检查中</span><button type="button" class="dialog-close" id="closeMailboxSettings" aria-label="关闭邮箱设置">×</button></div></div><div id="mailboxSettingsContent" class="mail-service-content mailbox-settings-content"><div class="mail-service-empty"><b>正在查询邮箱设置…</b>请稍候。</div></div><div class="settings-actions mailbox-settings-actions"><small id="mailboxSettingsCheckedAt"></small><button type="button" class="tool-button" id="refreshMailboxSettings">重新检测 DNS</button></div></div></dialog>
-  <script src="/static/mail-refresh.js?v=20260915-1"></script><script src="/static/mailbox-tools.js?v=20261111-dns-config-2"></script><script src="/static/app.js?v=20261222-mailboxes-1"></script>
+  <script src="/static/mail-refresh.js?v=20260915-1"></script><script src="/static/mailbox-tools.js?v=20261111-dns-config-2"></script><script src="/static/app.js?v=20261222-topnav-1"></script>
   <script src="/static/mobile.js?v=20261015-1"></script>
   <script src="/static/feishu.js?v=20261015-1"></script><script src="/static/feishu-ui.js?v=20261015-1"></script>
 </body></html>
