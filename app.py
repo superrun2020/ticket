@@ -32,6 +32,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from pydantic import BaseModel, EmailStr, Field
 from cryptography.fernet import Fernet, InvalidToken
 import pymysql
+import mail_api
 from starlette.middleware.gzip import GZipMiddleware
 
 
@@ -183,6 +184,11 @@ def password_matches(password: str, stored: str) -> bool:
 
 @app.middleware("http")
 async def require_login(request: Request, call_next):
+    if request.url.path == mail_api.SEARCH_PATH and request.method == "POST":
+        # The read-only endpoint authenticates a mailbox key, never a browser session.
+        if not request.headers.get("authorization", "").lower().startswith("bearer gfm_"):
+            return JSONResponse({"ok": False, "error": "INVALID_MAIL_KEY"}, status_code=401)
+        return await call_next(request)
     if request.url.path.startswith(INTERNAL_PROJECT_API_PREFIX) or request.url.path == "/api/integrations/telegram/incoming":
         if internal_api_authorized(request):
             return await call_next(request)
@@ -1710,6 +1716,8 @@ def public_mailbox_config(mailbox: dict, cfg: Optional[dict] = None) -> dict:
 @app.exception_handler(RequestValidationError)
 async def safe_mailbox_validation(request: Request, exc: RequestValidationError):
     # FastAPI's default validation response includes the rejected input.
+    if request.url.path == mail_api.SEARCH_PATH or '/read-keys' in request.url.path:
+        return JSONResponse({"ok": False, "error": "INVALID_MAIL_API_INPUT"}, status_code=422)
     if request.url.path in {"/api/admin/feishu-mailboxes", "/api/admin/mail-service/mailboxes"}:
         return JSONResponse({"ok": False, "error": "INVALID_MAILBOX_INPUT"}, status_code=422)
     return await request_validation_exception_handler(request, exc)
@@ -1779,7 +1787,7 @@ def bind_feishu_mailbox(payload: FeishuMailboxIn, request: Request):
 
 
 @app.get("/api/admin/mailboxes")
-def admin_mailboxes(request: Request):
+def admin_mailboxes(request: Request, all_workspaces: bool = False):
     context = require_admin(request)
     configs = mailbox_runtime_configs()
     with db() as conn:
@@ -1801,6 +1809,16 @@ def admin_mailboxes(request: Request):
             item["config"].update(imap_host="imap.feishu.cn", smtp_host="smtp.feishu.cn")
         item["password_available"] = item["provider"] != "feishu" and bool((cfg or {}).get("password"))
         mailboxes.append(item)
+    if all_workspaces:
+        # Directory entries only. Runtime configuration and actions stay in the active workspace.
+        with db() as conn:
+            mailboxes.extend(dict(row) for row in conn.execute("""
+                SELECT m.id, m.name, m.email, m.mailbox_tag, m.enabled, m.workspace_id, w.name workspace_name
+                FROM workspace_memberships wm
+                JOIN workspaces w ON w.id=wm.workspace_id
+                JOIN mailboxes m ON m.workspace_id=w.id
+                WHERE wm.user_id=? AND w.id<>?
+                ORDER BY w.name, m.email""", (context["id"], context["workspace_id"])))
     return {"ok": True, "mailboxes": mailboxes, "workspace_id": context["workspace_id"],
             "workspace_name": context["workspace_name"], "tags": mailbox_tags_for_workspace(context["workspace_id"])}
 
@@ -2776,3 +2794,4 @@ def static(filename: str):
 import feishu
 import sys
 feishu.install(sys.modules[__name__])
+mail_api.install(sys.modules[__name__])

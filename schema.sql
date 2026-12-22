@@ -148,3 +148,11 @@ CREATE TABLE IF NOT EXISTS managed_feishu_mailboxes (
   mailbox_id TEXT PRIMARY KEY REFERENCES mailboxes(id),
   password_ciphertext TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS mailbox_read_keys (
+  id TEXT PRIMARY KEY, digest TEXT NOT NULL UNIQUE,
+  user_id TEXT NOT NULL REFERENCES users(id), workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  mailbox_id TEXT NOT NULL REFERENCES mailboxes(id), mailbox_email TEXT NOT NULL,
+  created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_mailbox_keys_owner ON mailbox_read_keys(user_id, workspace_id, mailbox_id);
