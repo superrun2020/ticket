@@ -26,6 +26,8 @@ from pathlib import Path
 from typing import Iterator, List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, EmailStr, Field
 from cryptography.fernet import Fernet, InvalidToken
@@ -497,6 +499,14 @@ class GoogleMailboxIn(BaseModel):
     mailbox_tag: str = Field(min_length=1, max_length=40)
 
 
+class FeishuMailboxIn(BaseModel):
+    workspace_id: str = Field(min_length=1, max_length=100)
+    mailbox_email: EmailStr
+    display_name: str = Field(default="", max_length=120)
+    app_password: str = Field(min_length=1, max_length=256, repr=False)
+    mailbox_tag: str = Field(min_length=1, max_length=40)
+
+
 class MailServiceDomainIn(BaseModel):
     name: str = Field(min_length=3, max_length=253)
     description: str = Field(default="", max_length=255)
@@ -506,7 +516,8 @@ class MailServiceMailboxIn(BaseModel):
     domain: str = Field(min_length=3, max_length=253)
     username: str = Field(min_length=1, max_length=64)
     display_name: str = Field(default="", max_length=255)
-    password: str = Field(min_length=8, max_length=500)
+    password: str = Field(min_length=8, max_length=500, repr=False)
+    receive_new_mail: bool = False
     workspace_id: str = Field(default="geekforest", min_length=1, max_length=100)
     mailbox_tag: str = Field(default="未分类", min_length=1, max_length=40)
 
@@ -765,6 +776,15 @@ def mail_tls_ready() -> bool:
     return ready
 
 
+def mail2_primary_mx(records: list[str]) -> bool:
+    routes = [(int(parts[0]), parts[1].lower().rstrip(".")) for value in records
+              if len(parts := value.split()) == 2 and parts[0].isdigit()]
+    if not routes:
+        return False
+    priority = min(routes)[0]
+    return {host for rank, host in routes if rank == priority} == {"mail2.willech.com"}
+
+
 def domain_mail_status(domain: dict, tls_ready: bool, force: bool = False) -> dict:
     name = domain["name"]
     zone = domain.get("dns_zone_file", "")
@@ -802,11 +822,18 @@ def domain_mail_status(domain: dict, tls_ready: bool, force: bool = False) -> di
     selectors = list(dict.fromkeys(selectors))
     selector_names = [selector.rstrip(".") if selector.endswith(f".{name}.") else selector.rstrip(".") for selector in selectors]
     dkim_results = [dns_short(selector, "TXT") for selector in selector_names]
-    mx_ok = any("mail2.willech.com" in value.lower() for value in mx_records)
+    mx_ok = mail2_primary_mx(mx_records)
     spf_values = [value.replace('" "', '').replace('"', '') for value in txt_records if "v=spf1" in value.lower()]
-    spf_ok = len(spf_values) == 1 and bool(re.search(r"(?:^|\s)[+?~-]?mx(?::|/|\s|$)", spf_values[0], re.I))
-    dkim_ok = len(selector_names) >= 2 and all(any("v=dkim1" in value.lower() for value in values) for values in dkim_results)
-    dmarc_ok = any("v=dmarc1" in value.lower() for value in dmarc_records)
+    spf_ok = len(spf_values) == 1 and bool(re.search(r"(?:^|\s)\+?mx(?:\s|$)", spf_values[0], re.I))
+    from mail_dns import zone_txt_records
+    try:
+        expected_txt = zone_txt_records(name, zone)
+    except Exception:
+        expected_txt = {}
+    dkim_ok = len(selector_names) >= 2 and all(
+        len(values) == 1 and values[0].replace('" "', '').replace('"', '') == expected_txt.get(selector.removesuffix('.' + name))
+        for selector, values in zip(selector_names, dkim_results))
+    dmarc_ok = len(dmarc_records) == 1 and "v=dmarc1" in dmarc_records[0].lower()
     checks = [
         {"id": "bound", "name": "域名已绑定", "passed": bool(domain["enabled"]),
             "detail": "Stalwart 域名已启用" if domain["enabled"] else "Stalwart 域名未启用"},
@@ -947,7 +974,7 @@ def should_send_workspace_ticket_ack(workspace_id: str, sender_email: str) -> bo
 def mailbox_can_auto_create_ticket(mailbox: sqlite3.Row) -> bool:
     mailbox_id = str(mailbox["id"] or "")
     mailbox_email = str(mailbox["email"] or "").strip().lower()
-    return mailbox_id.startswith("project-") or mailbox_id in {"telegram", "google-admob"} or mailbox_id.lower() in AUTO_CREATE_MAILBOXES or mailbox_email in AUTO_CREATE_MAILBOXES
+    return mailbox_id.startswith(("project-", "managed-feishu-", "managed-stalwart-inbox-")) or mailbox_id in {"telegram", "google-admob"} or mailbox_id.lower() in AUTO_CREATE_MAILBOXES or mailbox_email in AUTO_CREATE_MAILBOXES
 
 
 def parse_recipient_list(raw: str) -> list[str]:
@@ -1578,6 +1605,47 @@ def mail_service_catalog(request: Request):
         "mailboxes": accounts, "workspaces": workspaces, "tag_suggestions": tag_suggestions}
 
 
+@app.post("/api/mailboxes/{mailbox_id}/checks/{check_id}/configure")
+def configure_mailbox_check(mailbox_id: str, check_id: str, request: Request):
+    context = require_admin(request)
+    origin = os.getenv('TICKET_PUBLIC_BASE_URL', '').rstrip('/') or str(request.base_url).rstrip('/')
+    if request.headers.get('origin') != origin:
+        raise HTTPException(403, detail={'error': 'ORIGIN_REJECTED'})
+    if check_id not in {'bound', 'mx', 'spf', 'dkim', 'dmarc', 'tls'}:
+        raise HTTPException(422, detail={'error': 'INVALID_CHECK'})
+    data = mailbox_settings(mailbox_id, request)
+    domain_name = normalize_mail_domain(data['domain']['name'])
+    from mail_dns import configure_mail_dns, repair_lock
+    if not repair_lock.acquire(blocking=False):
+        raise HTTPException(409, detail={'error': 'DNS_CONFIG_BUSY'})
+    try:
+        domain = next((item for item in stalwart_list('Domain') if item.get('name', '').lower() == domain_name), None)
+        if not domain:
+            raise HTTPException(409, detail={'error': 'MAIL_DOMAIN_NOT_CONFIGURED'})
+        if check_id == 'bound':
+            result = stalwart_jmap([['x:Domain/set', {'update': {str(domain['id']): {'isEnabled': True}}}, 'enableDomain']])
+            if stalwart_result(result, 'enableDomain').get('notUpdated'):
+                raise HTTPException(502, detail={'error': 'DOMAIN_ENABLE_FAILED'})
+            sync_stalwart_catalog()
+        elif check_id != 'tls':
+            configure_mail_dns(domain_name, domain.get('dnsZoneFile', ''), check_id)
+        global mail_tls_status_cache
+        mail_tls_status_cache = (0, False)
+        mail_domain_status_cache.pop(domain_name, None)
+        logging.getLogger('ticket-audit').info('mail DNS configured actor=%s domain=%s check=%s', context['username'], domain_name, check_id)
+        return mailbox_settings(mailbox_id, request, refresh=True)
+    except ValueError as exc:
+        allowed = {'DNS_CREDENTIALS_MISSING', 'DNS_CONFLICTING_RECORDS', 'DNS_PROVIDER_NOT_CONFIGURED', 'DKIM_KEYS_UNAVAILABLE', 'DNS_PROVIDER_REQUEST_FAILED'}
+        raise HTTPException(409, detail={'error': str(exc) if str(exc) in allowed else 'DNS_CONFIGURATION_FAILED'})
+    except HTTPException:
+        raise
+    except Exception:
+        logging.getLogger('ticket-audit').warning('mail DNS configuration failed domain=%s check=%s', domain_name, check_id)
+        raise HTTPException(502, detail={'error': 'DNS_CONFIGURATION_FAILED'})
+    finally:
+        repair_lock.release()
+
+
 @app.get("/api/mailboxes/{mailbox_id}/settings")
 def mailbox_settings(mailbox_id: str, request: Request, refresh: bool = False):
     context = current_context(request)
@@ -1639,9 +1707,80 @@ def public_mailbox_config(mailbox: dict, cfg: Optional[dict] = None) -> dict:
     }
 
 
+@app.exception_handler(RequestValidationError)
+async def safe_mailbox_validation(request: Request, exc: RequestValidationError):
+    # FastAPI's default validation response includes the rejected input.
+    if request.url.path in {"/api/admin/feishu-mailboxes", "/api/admin/mail-service/mailboxes"}:
+        return JSONResponse({"ok": False, "error": "INVALID_MAILBOX_INPUT"}, status_code=422)
+    return await request_validation_exception_handler(request, exc)
+
+
+def mailbox_admin_write(request: Request, workspace_id: Optional[str] = None) -> dict:
+    context = require_admin(request)
+    origin = os.getenv("TICKET_PUBLIC_BASE_URL", "").rstrip("/") or str(request.base_url).rstrip("/")
+    if request.headers.get("origin") != origin:
+        raise HTTPException(403, detail={"error": "ORIGIN_REJECTED"})
+    if workspace_id is not None and workspace_id != context["workspace_id"]:
+        raise HTTPException(403, detail={"error": "WORKSPACE_CHANGED"})
+    if not os.getenv("TICKET_SESSION_SECRET") or SESSION_SECRET == "development-only-change-me":
+        raise HTTPException(503, detail={"error": "MAILBOX_SECRET_UNAVAILABLE"})
+    return context
+
+
+@app.get("/admin/mailboxes")
+def mailbox_admin_page(request: Request):
+    require_admin(request)
+    return FileResponse(ROOT / "static" / "mailboxes.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/admin/mailbox-domains")
+def mailbox_domains(request: Request):
+    require_admin(request)
+    domains = [d for d in map(public_stalwart_domain, stalwart_list("Domain")) if d["enabled"]]
+    return {"ok": True, "domains": sorted(d["name"] for d in domains)}
+
+
+@app.post("/api/admin/feishu-mailboxes")
+def bind_feishu_mailbox(payload: FeishuMailboxIn, request: Request):
+    from mail_worker import verify_feishu_mailbox
+
+    context = mailbox_admin_write(request, payload.workspace_id)
+    workspace = context["workspace_id"]
+    if workspace != "geekforest":
+        raise HTTPException(403, detail={"error": "WORKSPACE_FORBIDDEN"})
+    email_address = str(payload.mailbox_email).lower()
+    tag = ensure_workspace_mailbox_tag(workspace, payload.mailbox_tag)
+    name = payload.display_name.strip() or email_address.split("@")[0]
+    password = payload.app_password.strip()
+    if not password or any(ch in password for ch in "\r\n\0"):
+        raise HTTPException(422, detail={"error": "INVALID_MAILBOX_INPUT"})
+    with db() as conn:
+        if conn.execute("SELECT 1 FROM mailboxes WHERE email=? COLLATE NOCASE", (email_address,)).fetchone():
+            raise HTTPException(409, detail={"error": "MAILBOX_EXISTS"})
+    try:
+        baseline = verify_feishu_mailbox(email_address, password)
+    except Exception:
+        raise HTTPException(422, detail={"error": "FEISHU_MAIL_VERIFY_FAILED"}) from None
+    mailbox_id, ts = f"managed-feishu-{uuid.uuid4()}", now()
+    encrypted = secret_box().encrypt(password.encode()).decode()
+    try:
+        with db() as conn:
+            conn.execute("""INSERT INTO mailboxes(id,name,email,color,created_at,enabled,workspace_id,mailbox_tag)
+                VALUES(?,?,?,'#3370ff',?,1,?,?)""", (mailbox_id, name, email_address, ts, workspace, tag))
+            conn.execute("""INSERT INTO managed_feishu_mailboxes(mailbox_id,password_ciphertext,created_by,created_at)
+                VALUES(?,?,?,?)""", (mailbox_id, encrypted, context["username"], ts))
+            conn.execute("INSERT INTO mailbox_sync(mailbox_id,last_uid,updated_at) VALUES(?,?,?)",
+                         (mailbox_id, baseline, ts))
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, detail={"error": "MAILBOX_EXISTS"}) from None
+    logging.getLogger("ticket-audit").info("feishu mailbox bound actor=%s mailbox=%s workspace=%s",
+                                           context["username"], mailbox_id, workspace)
+    return {"ok": True, "mailbox": {"id": mailbox_id, "email": email_address, "ticket_connected": True}}
+
+
 @app.get("/api/admin/mailboxes")
 def admin_mailboxes(request: Request):
-    require_admin(request)
+    context = require_admin(request)
     configs = mailbox_runtime_configs()
     with db() as conn:
         rows = [row_dict(x) for x in conn.execute("""SELECT m.*,w.name workspace_name,
@@ -1650,27 +1789,68 @@ def admin_mailboxes(request: Request):
             MAX(msg.created_at) latest_message_at
             FROM mailboxes m LEFT JOIN workspaces w ON w.id=m.workspace_id
             LEFT JOIN tickets t ON t.mailbox_id=m.id LEFT JOIN messages msg ON msg.ticket_id=t.id
-            GROUP BY m.id ORDER BY w.name,m.email""")]
+            WHERE m.workspace_id=? GROUP BY m.id ORDER BY m.email""", (context["workspace_id"],))]
     mailboxes = []
     for row in rows:
         cfg = configs.get(row["id"])
         item = dict(row)
         item["provider"] = (cfg or {}).get("provider") or ("google" if str(row["id"]).startswith("managed-google-") else "stalwart" if str(row["id"]).startswith("managed-stalwart-") else "standard")
         item["config"] = public_mailbox_config(row, cfg)
-        item["password_available"] = bool((cfg or {}).get("password"))
+        if row["id"].startswith("managed-feishu-"):
+            item["provider"] = "feishu"
+            item["config"].update(imap_host="imap.feishu.cn", smtp_host="smtp.feishu.cn")
+        item["password_available"] = item["provider"] != "feishu" and bool((cfg or {}).get("password"))
         mailboxes.append(item)
-    return {"ok": True, "mailboxes": mailboxes}
+    return {"ok": True, "mailboxes": mailboxes, "workspace_id": context["workspace_id"],
+            "workspace_name": context["workspace_name"], "tags": mailbox_tags_for_workspace(context["workspace_id"])}
+
+
+@app.post("/api/admin/mailboxes/{mailbox_id}/verify")
+def verify_hosted_mailbox(mailbox_id: str, request: Request):
+    from mail_worker import verify_hosted_logins
+
+    context = mailbox_admin_write(request)
+    with db() as conn:
+        row = conn.execute("""SELECT m.email, s.mailbox_id AS cursor_id FROM mailboxes m
+            JOIN managed_stalwart_mailboxes a ON a.id=m.id AND a.mailbox_email=m.email
+                AND a.workspace_id=m.workspace_id AND a.enabled=1
+            LEFT JOIN mailbox_sync s ON s.mailbox_id=m.id
+            WHERE m.id=? AND m.id GLOB 'managed-stalwart-inbox-*' AND m.enabled=1 AND m.workspace_id=?""",
+            (mailbox_id, context["workspace_id"])).fetchone()
+    if not row:
+        raise HTTPException(404, detail={"error": "MAILBOX_NOT_FOUND"})
+    cfg = mailbox_runtime_configs().get(mailbox_id)
+    if not cfg or cfg.get("provider") != "stalwart" or cfg.get("workspace_id") != context["workspace_id"] or cfg["email"] != row["email"]:
+        raise HTTPException(503, detail={"error": "MAILBOX_CONFIG_PENDING"})
+    checks = verify_hosted_logins(row["email"], cfg["password"])
+    checks["worker"] = bool(row["cursor_id"] and worker and worker.thread and worker.thread.is_alive())
+    domain = row["email"].rsplit("@", 1)[1]
+    try:
+        item = next((d for d in map(public_stalwart_domain, stalwart_list("Domain")) if d["name"] == domain), None)
+        if item:
+            status = domain_mail_status(item, checks["imap"] and checks["smtp"], force=True)
+            checks.update({c["id"]: c["passed"] for c in status["checks"] if c["id"] != "tls"})
+        else:
+            checks["bound"] = False
+    except HTTPException:
+        checks["catalog"] = False
+    logging.getLogger("ticket-audit").info("mailbox verified actor=%s mailbox=%s ready=%s",
+                                           context["username"], mailbox_id, all(checks.values()))
+    return {"ok": True, "ready": all(checks.values()), "checks": checks}
 
 
 @app.post("/api/admin/mailboxes/{mailbox_id}/secret")
 def admin_mailbox_secret(mailbox_id: str, request: Request):
-    context = require_admin(request)
+    context = mailbox_admin_write(request)
     configs = mailbox_runtime_configs()
     cfg = configs.get(mailbox_id)
     with db() as conn:
-        mailbox = conn.execute("SELECT * FROM mailboxes WHERE id=?", (mailbox_id,)).fetchone()
+        mailbox = conn.execute("SELECT * FROM mailboxes WHERE id=? AND workspace_id=?",
+                               (mailbox_id, context["workspace_id"])).fetchone()
     if not mailbox:
         raise HTTPException(404, detail={"error": "MAILBOX_NOT_FOUND"})
+    if mailbox_id.startswith("managed-feishu-"):
+        raise HTTPException(404, detail={"error": "MAILBOX_PASSWORD_NOT_AVAILABLE"})
     password = (cfg or {}).get("password")
     if not password:
         raise HTTPException(404, detail={"error": "MAILBOX_PASSWORD_NOT_AVAILABLE"})
@@ -1692,6 +1872,8 @@ def mailbox_client_config(mailbox_id: str, request: Request):
         ).fetchone()
         if not mailbox or not mailbox_access_allowed(conn, context, mailbox_id):
             raise HTTPException(404, detail={"error": "MAILBOX_NOT_FOUND"})
+    if mailbox_id.startswith("managed-feishu-"):
+        raise HTTPException(404, detail={"error": "MAILBOX_PASSWORD_NOT_AVAILABLE"})
     password = (cfg or {}).get("password")
     if not password:
         raise HTTPException(404, detail={"error": "MAILBOX_PASSWORD_NOT_AVAILABLE"})
@@ -1748,13 +1930,20 @@ def create_mail_service_domain(payload: MailServiceDomainIn, request: Request):
 
 @app.post("/api/admin/mail-service/mailboxes")
 def create_mail_service_mailbox(payload: MailServiceMailboxIn, request: Request):
-    context = require_admin(request)
+    context = mailbox_admin_write(request, payload.workspace_id)
     domain, username = normalize_mail_domain(payload.domain), normalize_mailbox_username(payload.username)
     email_address = f"{username}@{domain}"
+    with db() as conn:
+        if conn.execute("SELECT 1 FROM mailboxes WHERE email=? COLLATE NOCASE", (email_address,)).fetchone():
+            raise HTTPException(409, detail={"error": "MAILBOX_EXISTS"})
     domains = stalwart_list("Domain")
     domain_record = next((x for x in domains if str(x.get("name", "")).lower() == domain), None)
-    if not domain_record:
+    if not domain_record or domain_record.get("isEnabled") is False:
         raise HTTPException(404, detail={"error": "DOMAIN_NOT_FOUND"})
+    if not payload.password.isascii() or not payload.password.isprintable() or not payload.password.strip():
+        raise HTTPException(422, detail={"error": "INVALID_MAILBOX_PASSWORD"})
+    if payload.receive_new_mail and not mail2_primary_mx(dns_short(domain, "MX")):
+        raise HTTPException(409, detail={"error": "MAILBOX_MX_NOT_READY"})
     if any(public_stalwart_account(x)["email"] == email_address for x in stalwart_list("Account")):
         raise HTTPException(409, detail={"error": "MAILBOX_EXISTS"})
     with db() as conn:
@@ -1767,7 +1956,8 @@ def create_mail_service_mailbox(payload: MailServiceMailboxIn, request: Request)
     created = stalwart_result(result, "createMailbox").get("created", {}).get("new")
     if not created or not created.get("id"):
         raise HTTPException(502, detail={"error": "MAILBOX_CREATE_FAILED"})
-    account_id, mailbox_id, ts = str(created["id"]), f"stalwart-{created['id']}", now()
+    account_id, ts = str(created["id"]), now()
+    mailbox_id = ("managed-stalwart-inbox-" if payload.receive_new_mail else "stalwart-") + account_id
     encrypted = secret_box().encrypt(payload.password.encode()).decode()
     with db() as conn:
         conn.execute("""INSERT INTO managed_stalwart_mailboxes
@@ -1778,11 +1968,14 @@ def create_mail_service_mailbox(payload: MailServiceMailboxIn, request: Request)
             VALUES(?,?,?,'#6558d3',?,1,?,?)""", (mailbox_id, payload.display_name.strip() or username, email_address,
             ts, payload.workspace_id, mailbox_tag))
         conn.execute("INSERT INTO mailbox_sync(mailbox_id,last_uid,updated_at) VALUES(?,0,?)", (mailbox_id, ts))
-    sync_stalwart_catalog()
+    try:
+        sync_stalwart_catalog()
+    except HTTPException:
+        logging.getLogger("ticket-audit").warning("catalog refresh pending mailbox=%s", mailbox_id)
     logging.getLogger("ticket-audit").info("mailbox created actor=%s mailbox=%s account=%s workspace=%s ip=%s",
         context["username"], email_address, account_id, payload.workspace_id,
         request.client.host if request.client else "unknown")
-    return {"ok": True, "mailbox": {"id": account_id, "email": email_address, "ticket_connected": True}}
+    return {"ok": True, "mailbox": {"id": account_id, "mailbox_id": mailbox_id, "email": email_address, "ticket_connected": True}}
 
 
 @app.post("/api/ai/translate")
@@ -2524,7 +2717,9 @@ def receive_mail(mail: IncomingMail):
                 logging.getLogger("ticket-mail").warning("skip invalid inbound attachment ticket=%s filename=%s", ticket_id, item.filename)
         if not mail.historical:
             feishu.enqueue(conn, message_id, ticket_id, mailbox)
-        send_ack = not ticket and not mail.historical and mail.mailbox_id != "telegram" and should_send_workspace_ticket_ack(mailbox["workspace_id"], str(mail.sender_email))
+        send_ack = (not ticket and not mail.historical and mail.mailbox_id != "telegram"
+                    and not mail.mailbox_id.startswith(("managed-feishu-", "managed-stalwart-inbox-"))
+                    and should_send_workspace_ticket_ack(mailbox["workspace_id"], str(mail.sender_email)))
         if send_ack:
             ack = (
                 f"Hello {mail.sender_name},\n\n"
@@ -2573,7 +2768,7 @@ def index():
 
 @app.get("/static/{filename}")
 def static(filename: str):
-    if filename not in {"feishu-ui.js", "feishu.css", "feishu.js", "mobile.css", "mobile.js", "app.js", "mailbox-tools.js", "mail-refresh.js", "styles.css", "login.js", "login.css", "overrides.css", "settings.css", "scrollfix.css", "workspaces.css", "tags.css", "branding.css", "label-picker.css", "translate-button.css", "mail-client.css", "ticket-logo.png", "apple-touch-icon.png", "favicon.ico"}:
+    if filename not in {"mailboxes.js", "mailboxes.css", "feishu-ui.js", "feishu.css", "feishu.js", "mobile.css", "mobile.js", "app.js", "mailbox-tools.js", "mail-refresh.js", "styles.css", "login.js", "login.css", "overrides.css", "settings.css", "scrollfix.css", "workspaces.css", "tags.css", "branding.css", "label-picker.css", "translate-button.css", "mail-client.css", "ticket-logo.png", "apple-touch-icon.png", "favicon.ico"}:
         raise HTTPException(404)
     return FileResponse(ROOT / "static" / filename, headers={"Cache-Control": "public, max-age=300, stale-while-revalidate=86400"})
 

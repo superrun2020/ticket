@@ -40,14 +40,14 @@ jobs:
           DEPLOY_USER: ${{ secrets.TICKET_DEPLOY_USER }}
           DEPLOY_PORT: ${{ secrets.TICKET_DEPLOY_PORT || '22' }}
         run: |
-          ssh -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" 'set -eu; stamp=$(date +%Y%m%d-%H%M%S); target=/opt/ticket-system-backups/github-$stamp; mkdir -p "$target"; cp -a /opt/ticket-system/. "$target/app"; test ! -f /opt/ticket-system/data/tickets.db || cp /opt/ticket-system/data/tickets.db "$target/tickets.db"'
+          ssh -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" 'set -eu; umask 077; stamp=$(date +%Y%m%d-%H%M%S); target=/opt/ticket-system-backups/github-$stamp; mkdir -p "$target"; cp -a /opt/ticket-system/. "$target/app"; test ! -f /opt/ticket-system/data/tickets.db || cp /opt/ticket-system/data/tickets.db "$target/tickets.db"'
       - name: Upload application
         env:
           DEPLOY_HOST: ${{ secrets.TICKET_DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.TICKET_DEPLOY_USER }}
           DEPLOY_PORT: ${{ secrets.TICKET_DEPLOY_PORT || '22' }}
         run: |
-          rsync -az --delete -e "ssh -p $DEPLOY_PORT" \
+          rsync -az -e "ssh -p $DEPLOY_PORT" \
             --exclude '.git/' --exclude '.github/' --exclude '.env' --exclude 'data/' \
             --exclude 'mailboxes.json' --exclude '.venv/' --exclude '__pycache__/' \
             ./ "$DEPLOY_USER@$DEPLOY_HOST:/opt/ticket-system/"

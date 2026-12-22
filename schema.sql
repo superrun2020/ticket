@@ -142,3 +142,9 @@ CREATE INDEX IF NOT EXISTS idx_feishu_jobs_due ON feishu_notification_outbox(sta
 CREATE TABLE IF NOT EXISTS feishu_audit (
  id TEXT PRIMARY KEY, user_id TEXT, action TEXT NOT NULL, created_at REAL NOT NULL
 );
+
+-- The address, workspace, tag and enabled flag are authoritative in mailboxes.
+CREATE TABLE IF NOT EXISTS managed_feishu_mailboxes (
+  mailbox_id TEXT PRIMARY KEY REFERENCES mailboxes(id),
+  password_ciphertext TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL
+);
