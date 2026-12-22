@@ -21,7 +21,7 @@ from email.message import EmailMessage
 from email.utils import formatdate, getaddresses, make_msgid, parseaddr
 from html.parser import HTMLParser
 from pathlib import Path
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 
 log = logging.getLogger("ticket-mail")
 TICKET_RE = re.compile(r"\[(TKT-\d+)\]", re.I)
@@ -243,6 +243,60 @@ def _project_config(row: dict) -> dict:
     }
 
 
+FEISHU_IMAP = "imap.feishu.cn"
+FEISHU_SMTP = "smtp.feishu.cn"
+
+
+def verify_feishu_mailbox(address: str, password: str) -> int:
+    """Verify both logins without sending mail or fetching historical messages."""
+    tls = ssl.create_default_context()
+    with imaplib.IMAP4_SSL(FEISHU_IMAP, 993, ssl_context=tls, timeout=12) as client:
+        client.login(address, password)
+        status, data = client.status("INBOX", "(UIDNEXT)")
+        match = re.search(rb"UIDNEXT (\d+)", data[0], re.I) if status == "OK" and data and data[0] else None
+        if not match or int(match[1]) < 1:
+            raise ValueError("INBOX_UID_UNAVAILABLE")
+        baseline = int(match[1]) - 1
+    with smtplib.SMTP_SSL(FEISHU_SMTP, 465, context=tls, timeout=12) as smtp:
+        smtp.login(address, password)
+    return baseline
+
+
+def _managed_feishu_configs(root: Path) -> list[dict]:
+    path = root / "data" / "tickets.db"
+    secret = os.getenv("TICKET_SESSION_SECRET")
+    if not path.exists() or not secret:
+        return []
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = list(conn.execute("""SELECT m.id,m.name,m.email,m.workspace_id,m.mailbox_tag,m.color,f.password_ciphertext
+            FROM managed_feishu_mailboxes f JOIN mailboxes m ON m.id=f.mailbox_id
+            WHERE m.enabled=1 AND m.workspace_id='geekforest' AND m.id GLOB 'managed-feishu-*'"""))
+    except sqlite3.OperationalError:
+        log.warning("Feishu mailbox settings unavailable")
+        return []
+    finally:
+        conn.close()
+    box = Fernet(base64.urlsafe_b64encode(hashlib.sha256(secret.encode()).digest()))
+    configs = []
+    for row in rows:
+        try:
+            password = box.decrypt(row["password_ciphertext"].encode()).decode()
+        except (InvalidToken, UnicodeError):
+            log.warning("Feishu credential unavailable for %s", row["id"])
+            continue
+        configs.append({
+            "id": row["id"], "name": row["name"], "email": row["email"], "color": row["color"],
+            "workspace_id": row["workspace_id"], "mailbox_tag": row["mailbox_tag"], "provider": "feishu",
+            "imap_host": FEISHU_IMAP, "imap_port": 993, "imap_folder": "INBOX",
+            "username": row["email"], "smtp_username": row["email"], "password": password,
+            "smtp_host": FEISHU_SMTP, "smtp_port": 465, "smtp_ssl": True,
+            "sync_existing_on_first_run": True,  # UIDNEXT was recorded at binding, even for an empty inbox.
+        })
+    return configs
+
+
 def _managed_google_configs(root: Path) -> list[dict]:
     path = root / "data" / "tickets.db"
     if not path.exists():
@@ -271,7 +325,7 @@ def _managed_google_configs(root: Path) -> list[dict]:
     return configs
 
 
-def _managed_stalwart_configs(root: Path) -> list[dict]:
+def _managed_stalwart_configs(root: Path, *, inbox_only: bool = False) -> list[dict]:
     path = root / "data" / "tickets.db"
     if not path.exists():
         return []
@@ -279,11 +333,13 @@ def _managed_stalwart_configs(root: Path) -> list[dict]:
     conn.row_factory = sqlite3.Row
     try:
         rows = list(conn.execute("""SELECT id,display_name,mailbox_email,password_ciphertext,mailbox_tag,workspace_id
-            FROM managed_stalwart_mailboxes WHERE enabled=1"""))
+            FROM managed_stalwart_mailboxes WHERE enabled=1 AND (?=0 OR id GLOB 'managed-stalwart-inbox-*')""", (int(inbox_only),)))
     except sqlite3.OperationalError:
         return []
     finally:
         conn.close()
+    if not rows:
+        return []
     key = base64.urlsafe_b64encode(hashlib.sha256(os.environ["TICKET_SESSION_SECRET"].encode()).digest())
     box = Fernet(key)
     host = os.getenv("STALWART_MAIL_HOST", "mail2.willech.com")
@@ -352,12 +408,12 @@ def load_configs(root: Path) -> list[dict]:
         finally:
             conn.close()
         configs = [_project_config(r) for r in rows]
-        return _dedupe_configs(configs + _managed_google_configs(root) + _managed_stalwart_configs(root) + _eddy_configs())
+        return _dedupe_configs(configs + _managed_feishu_configs(root) + _managed_google_configs(root) + _managed_stalwart_configs(root) + _eddy_configs())
     path = Path(os.getenv("TICKET_MAILBOXES_FILE", root / "mailboxes.json"))
     if not path.exists():
-        return []
+        return _managed_feishu_configs(root) + _managed_stalwart_configs(root, inbox_only=True)
     data = json.loads(path.read_text(encoding="utf-8"))
-    return _dedupe_configs([x for x in data if x.get("enabled", True)] + _managed_google_configs(root) + _managed_stalwart_configs(root) + _eddy_configs())
+    return _dedupe_configs([x for x in data if x.get("enabled", True)] + _managed_feishu_configs(root) + _managed_google_configs(root) + _managed_stalwart_configs(root) + _eddy_configs())
 
 
 class MailWorker:
@@ -410,7 +466,10 @@ class MailWorker:
                     try:
                         self.sync_mailbox(cfg, send=True)
                     except Exception:
-                        log.exception("mailbox cycle failed for %s", cfg.get("id"))
+                        if cfg.get("provider") == "feishu":
+                            log.warning("Feishu mailbox cycle failed for %s", cfg["id"])
+                        else:
+                            log.exception("mailbox cycle failed for %s", cfg.get("id"))
                 try:
                     from app import classify_pending_tickets
                     classified = classify_pending_tickets(int(os.getenv("TICKET_AI_CLASSIFY_BATCH", "5")))
@@ -452,6 +511,8 @@ class MailWorker:
         from app import now
         with self.db() as conn:
             for cfg in configs:
+                if cfg.get("provider") == "feishu":
+                    continue  # Local binding already owns the mailbox and cursor. Never re-enable a stale record.
                 identity = " ".join(str(cfg.get(key, "")) for key in ("id", "name", "email")).lower()
                 mailbox_tag = "NOC-ASN邮箱" if "noc" in identity else cfg.get("mailbox_tag", "未分类")
                 if mailbox_tag == "ASN邮箱":
@@ -486,7 +547,7 @@ class MailWorker:
                     conn.execute("UPDATE mailbox_sync SET last_uid=?,updated_at=datetime('now') WHERE mailbox_id=?", (baseline, cfg["id"]))
                 log.info("initialized %s at UID %s without historical backfill", cfg["id"], baseline)
                 return
-            if last_uid == 0 and os.getenv("TICKET_MAIL_BACKFILL", "0") == "1" and not backfill_active:
+            if last_uid == 0 and os.getenv("TICKET_MAIL_BACKFILL", "0") == "1" and not backfill_active and cfg.get("provider") != "feishu":
                 typ, existing = client.uid("search", None, "ALL")
                 existing_uids = existing[0].split() if typ == "OK" and existing else []
                 backfill_target = int(existing_uids[-1]) if existing_uids else 0
@@ -503,7 +564,10 @@ class MailWorker:
                     return
             typ, data = client.uid("search", None, f"UID {last_uid + 1}:*")
             if typ != "OK": return
-            pending_uids = data[0].split()
+            # IMAP n:* can return the highest existing UID even when n exceeds it.
+            pending_uids = [uid for uid in data[0].split() if int(uid) > last_uid]
+            if cfg.get("provider") == "feishu":
+                pending_uids = pending_uids[:50]
             if backfill_active:
                 pending_uids = [x for x in pending_uids if int(x) <= int(backfill_target or 0)]
                 pending_uids = pending_uids[:max(1, int(os.getenv("TICKET_MAIL_BACKFILL_BATCH_PER_MAILBOX", "50")))]
@@ -586,6 +650,8 @@ class MailWorker:
             smtp_user = cfg.get("smtp_username", cfg.get("username", cfg["email"]))
             smtp_password = self._password(cfg)
             sender_candidate = (os.getenv("TICKET_SMTP_FROM") or smtp_user or cfg.get("username") or cfg["email"]).strip()
+            if cfg.get("provider") == "feishu":
+                sender_candidate = cfg["email"]
             sender = sender_candidate if "@" in sender_candidate else cfg["email"]
             to_emails = [x.strip() for x in (row["to_emails"] or row["to_email"] or "").split(",") if x.strip()]
             msg["From"], msg["To"], msg["Subject"], msg["Date"], msg["Message-ID"] = sender, ", ".join(to_emails), row["subject"], formatdate(localtime=False), message_id
@@ -619,7 +685,7 @@ class MailWorker:
                 msg.add_attachment(path.read_bytes(), maintype=maintype, subtype=subtype, filename=attachment["filename"])
             try:
                 if smtp_ssl:
-                    smtp = smtplib.SMTP_SSL(smtp_host, smtp_port, context=ssl.create_default_context())
+                    smtp = smtplib.SMTP_SSL(smtp_host, smtp_port, context=ssl.create_default_context(), timeout=20)
                 else:
                     smtp = smtplib.SMTP(smtp_host, smtp_port); smtp.starttls(context=ssl.create_default_context())
                 try:
@@ -636,9 +702,9 @@ class MailWorker:
                     if row["message_id"]:
                         conn.execute("UPDATE messages SET delivery_status='sent',sent_at=?,internet_message_id=?,delivery_error=NULL WHERE id=?", (sent_at, message_id, row["message_id"]))
             except Exception as exc:
-                log.warning("send failed for %s: %s", row["id"], exc)
+                error_text = type(exc).__name__ if cfg.get("provider") == "feishu" else str(exc)[:500]
+                log.warning("send failed for %s: %s", row["id"], error_text)
                 failed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                error_text = str(exc)[:500]
                 with self.db() as conn:
                     conn.execute("UPDATE outbox SET status='failed',last_error=?,updated_at=? WHERE id=?", (error_text, failed_at, row["id"]))
                     if row["message_id"]:

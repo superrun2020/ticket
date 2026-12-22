@@ -1,0 +1,130 @@
+"""Exercise the admin page and both mailbox paths without external connections."""
+import os
+import secrets
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+import app
+import mail_worker
+
+
+class MailboxAdminTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        key = secrets.token_urlsafe(32)
+        self.enterContext(patch.dict(os.environ, {
+            "TICKET_SESSION_SECRET": key, "TICKET_MAILBOX_SOURCE": "local",
+            "TICKET_PUBLIC_BASE_URL": "https://testserver", "TICKET_MAIL_WORKER": "0",
+            "TICKET_MAILBOXES_FILE": str(self.root / "mailboxes.json"),
+        }))
+        self.enterContext(patch.object(app, "SESSION_SECRET", key))
+        self.enterContext(patch.object(app, "DB_PATH", self.root / "data/tickets.db"))
+        self.enterContext(patch.object(app, "LOGIN_PASSWORD", secrets.token_urlsafe()))
+        self.enterContext(patch.object(app, "mailbox_runtime_configs",
+            lambda: {cfg["id"]: cfg for cfg in mail_worker.load_configs(self.root)}))
+        app.init_db()
+        self.client = TestClient(app.app, base_url="https://testserver", headers={"Origin": "https://testserver"})
+        self.addCleanup(self.client.close)
+        self.login("geekforest")
+        self.bind_url = "/api/admin/feishu-mailboxes"
+        self.payload = dict(workspace_id="geekforest", mailbox_email="help@example.com",
+                            app_password=secrets.token_urlsafe(20), mailbox_tag="未分类")
+
+    def login(self, workspace):
+        self.client.cookies.set("ticket_session", app.session_token("user-admin", workspace, int(time.time()) + 600))
+
+    def test_admin_page_and_origins(self):
+        page = self.client.get("/admin/mailboxes")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("新建邮箱", page.text)
+        self.assertIn("绑定飞书邮箱", page.text)
+        self.assertEqual(self.client.post(self.bind_url, json=self.payload, headers={"Origin":"https://other.invalid"}).status_code, 403)
+        self.login("eddy-personal")
+        self.assertEqual(self.client.post(self.bind_url, json=self.payload).status_code, 403)
+        self.assertEqual(self.client.post(self.bind_url, json={**self.payload,"workspace_id":"eddy-personal"}).status_code, 403)
+        with app.db() as conn:
+            conn.execute("UPDATE users SET is_admin=0")
+        for path in ["/admin/mailboxes", "/api/admin/mailboxes", "/api/admin/mailbox-domains"]:
+            self.assertEqual(self.client.get(path).status_code, 403)
+        self.assertEqual(self.client.post(self.bind_url, json=self.payload).status_code, 403)
+        self.client.cookies.clear()
+        self.assertEqual(self.client.get("/admin/mailboxes", follow_redirects=False).status_code, 303)
+
+    def test_validation_and_provider_errors_are_private(self):
+        with patch.object(mail_worker, "verify_feishu_mailbox", side_effect=ValueError(self.payload["app_password"])):
+            for payload in [self.payload, {**self.payload, "app_password": self.payload["app_password"]*30}]:
+                response = self.client.post(self.bind_url, json=payload)
+                self.assertEqual(response.status_code, 422)
+                self.assertNotIn(self.payload["app_password"], response.text)
+        with app.db() as conn:
+            self.assertFalse(conn.execute("SELECT 1 FROM managed_feishu_mailboxes").fetchone())
+
+    def test_binding_verifies_without_sending_preserves_cursor_and_does_not_export_password(self):
+        with patch.object(mail_worker.imaplib, "IMAP4_SSL") as imap, patch.object(mail_worker.smtplib, "SMTP_SSL") as smtp:
+            imap.return_value.__enter__.return_value.status.return_value = ("OK", [b"INBOX (UIDNEXT 81)"])
+            result = self.client.post(self.bind_url, json=self.payload)
+            self.assertEqual(result.status_code, 200)
+            smtp.return_value.__enter__.return_value.login.assert_called_once()
+            smtp.return_value.__enter__.return_value.send_message.assert_not_called()
+            self.assertEqual(self.client.post(self.bind_url, json=self.payload).status_code, 409)
+            imap.assert_called_once()
+        mid = result.json()["mailbox"]["id"]
+        app.init_db()
+        cfg, = mail_worker.load_configs(self.root)
+        self.assertEqual((cfg["id"], cfg["provider"], cfg["workspace_id"]), (mid, "feishu", "geekforest"))
+        self.assertTrue(cfg["password"] == self.payload["app_password"])
+        listing = self.client.get("/api/admin/mailboxes")
+        self.assertNotIn(self.payload["app_password"], listing.text)
+        item = next(x for x in listing.json()["mailboxes"] if x["id"] == mid)
+        self.assertFalse(item["password_available"])
+        self.assertEqual(item["config"]["smtp_host"], "smtp.feishu.cn")
+        for path in [f"/api/admin/mailboxes/{mid}/secret", f"/api/mailboxes/{mid}/client-config"]:
+            self.assertEqual(self.client.post(path).status_code, 404)
+        self.login("eddy-personal")
+        self.assertNotIn(mid, self.client.get("/api/admin/mailboxes").text)
+        with app.db() as conn:
+            self.assertEqual(conn.execute("SELECT last_uid FROM mailbox_sync WHERE mailbox_id=?", (mid,)).fetchone()[0], 80)
+            self.assertNotEqual(conn.execute("SELECT password_ciphertext FROM managed_feishu_mailboxes").fetchone()[0], cfg["password"])
+            conn.execute("UPDATE mailboxes SET enabled=0 WHERE id=?", (mid,))
+        mail_worker.MailWorker(self.root, app.db, app.receive_mail)._sync_config([cfg])
+        self.assertFalse(mail_worker.load_configs(self.root))
+
+    def test_first_new_message_imported_once_from_empty_inbox_without_ack(self):
+        with patch.object(mail_worker, "verify_feishu_mailbox", return_value=0):
+            self.assertEqual(self.client.post(self.bind_url, json=self.payload).status_code, 200)
+        cfg, = mail_worker.load_configs(self.root)
+        worker = mail_worker.MailWorker(self.root, app.db, app.receive_mail)
+        with patch.object(mail_worker.imaplib, "IMAP4_SSL") as imap:
+            def uid(action, *_):
+                if action == "search":
+                    return "OK", [b"1"]
+                return "OK", [(b"1", b"From: User <sender@example.com>\r\nSubject: Example\r\n\r\nHello")]
+            imap.return_value.uid.side_effect = uid
+            worker.sync_mailbox(cfg)
+            worker.sync_mailbox(cfg)
+        with app.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM tickets WHERE mailbox_id=?", (cfg["id"],)).fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0)
+
+    def test_create_hosted_mailbox_then_reject_duplicate_and_wrong_workspace(self):
+        payload = dict(username="finance", domain="example.com", display_name="Finance", receive_new_mail=True,
+                       password=secrets.token_urlsafe(), workspace_id="geekforest", mailbox_tag="未分类")
+        path = "/api/admin/mail-service/mailboxes"
+        domains = [{"id":"1","name":"example.com"}, {"id":"2","name":"off.example.com","isEnabled":False}]
+        created = {"methodResponses":[["x:Account/set", {"created":{"new":{"id":"3"}}}, "createMailbox"]]}
+        with patch.object(app, "stalwart_list", side_effect=lambda key: domains if key=="Domain" else []), \
+             patch.object(app, "stalwart_jmap", return_value=created) as create, patch.object(app, "sync_stalwart_catalog"):
+            self.assertEqual(self.client.get("/api/admin/mailbox-domains").json()["domains"], ["example.com"])
+            self.assertEqual(self.client.post(path, json={**payload,"workspace_id":"eddy-personal"}).status_code, 403)
+            self.assertEqual(self.client.post(path, json={**payload,"domain":"off.example.com"}).status_code, 404)
+            self.assertEqual(self.client.post(path, json=payload).status_code, 200)
+            self.assertEqual(self.client.post(path, json=payload).status_code, 409)
+            create.assert_called_once()
+        cfg, = mail_worker.load_configs(self.root)
+        self.assertEqual((cfg["email"], cfg["workspace_id"]), ("finance@example.com","geekforest"))

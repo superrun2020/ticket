@@ -12,7 +12,7 @@ class StaticAssetsTests(unittest.TestCase):
     def test_every_local_asset_referenced_by_entry_pages_is_served(self):
         root = Path(app.__file__).parent
         assets = set()
-        for page in ('index.html', 'login.html'):
+        for page in ('index.html', 'login.html', 'mailboxes.html'):
             assets.update(re.findall(r'(?:src|href)=[\"\x27](/static/[^\"\x27]+)', (root/'static'/page).read_text()))
         self.assertTrue(any('feishu.js' in x for x in assets))
         self.assertTrue(any('mobile.js' in x for x in assets))

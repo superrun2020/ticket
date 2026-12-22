@@ -46,8 +46,8 @@ test('delegated mail-list click opens a ticket after the list is redrawn', () =>
 test('mail navigation exposes a mailbox selector and cache-busted app script', () => {
   assert.match(indexSource, /id="mailboxQuickSwitcher"/);
   assert.match(indexSource, /邮箱列表/);
-  assert.match(indexSource, /app\.js\?v=20261111-mailbox-settings-1/);
-  assert.match(indexSource, /mailbox-tools\.js\?v=20261111-mailbox-settings-1/);
+  assert.match(indexSource, /app\.js\?v=20261222-mailboxes-1/);
+  assert.match(indexSource, /mailbox-tools\.js\?v=20261111-dns-config-2/);
   assert.match(indexSource, /id="mailboxSearchDialog"/);
   assert.match(indexSource, /id="mailboxSettingsDialog"/);
   assert.match(appSource, /quickSwitcher\.onchange=event=>\{void selectMailbox\(event\.target\.value,quickSwitcher\)\}/);
@@ -71,5 +71,6 @@ test('mail list is paginated and can continue loading older rows', () => {
 
 test('session exposes the default mailbox so the first list request is scoped', () => {
   assert.match(backendSource, /default_mailbox_id/);
-  assert.match(appSource, /state\.mailbox=state\.displayMode==='ticket'\?'all':\(d\.default_mailbox_id\|\|'all'\)/);
+  const init = appSource.slice(appSource.indexOf('async function loadSession()'), appSource.indexOf('function showLoadError()'));
+  assert.match(init, /state\.mailbox = state\.displayMode === 'ticket' \? 'all' : \(session\.default_mailbox_id \|\| 'all'\);[^]*await load\(\)/);
 });
