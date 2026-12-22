@@ -151,6 +151,30 @@ async function load(message = '') {
   }
 }
 
+function generatePassword() {
+  // 64 characters, so each random byte maps evenly to the alphabet.
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@';
+  let password;
+  do {
+    const bytes = crypto.getRandomValues(new Uint8Array(20));
+    password = Array.from(bytes, byte => alphabet[byte % alphabet.length]).join('');
+  } while (!/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/[0-9]/.test(password) || !/[!@]/.test(password));
+  return password;
+}
+
+function resetPasswordNote() {
+  $('#generatePassword').textContent = '默认密码';
+  $('#passwordNote').textContent = '';
+}
+
+$('#generatePassword').onclick = () => {
+  if (binding || saving) return;
+  $('#password').value = generatePassword();
+  $('#generatePassword').textContent = '重新生成';
+  $('#passwordNote').textContent = '已填入 20 位随机密码。创建成功后，可在邮箱列表中复制密码。';
+};
+$('#password').oninput = resetPasswordNote;
+
 async function openEditor(isFeishu) {
   const version = ++editorVersion;
   binding = isFeishu;
@@ -163,6 +187,8 @@ async function openEditor(isFeishu) {
   $('#external').hidden = $('#email').disabled = !binding;
   $('#tag').replaceChildren(...data.tags.map(tag => new Option(tag, tag, false, tag === '未分类')));
   $('#passwordLabel').textContent = binding ? '飞书邮箱客户端专用密码' : '邮箱密码（至少 8 位）';
+  $('#generatePassword').hidden = binding;
+  resetPasswordNote();
   $('#password').minLength = binding ? 1 : 8;
   $('#password').maxLength = binding ? 256 : 500;
   $('#domain').replaceChildren();
@@ -191,7 +217,7 @@ $('#editor').onsubmit = async event => {
     ? {...common, mailbox_email: $('#email').value.trim(), app_password: $('#password').value}
     : {...common, username: $('#username').value.trim(), domain: $('#domain').value,
        password: $('#password').value, receive_new_mail: true};
-  saving = $('#save').disabled = $('#cancel').disabled = $('#close').disabled = true;
+  saving = $('#generatePassword').disabled = $('#save').disabled = $('#cancel').disabled = $('#close').disabled = true;
   $('#formStatus').textContent = binding ? '正在验证 IMAP 和 SMTP…' : '正在创建邮箱…';
   try {
     const result = await api(binding ? '/api/admin/feishu-mailboxes' : '/api/admin/mail-service/mailboxes', payload);
@@ -205,7 +231,8 @@ $('#editor').onsubmit = async event => {
     $('#formStatus').textContent = errors[error.message] || '未能确认操作结果，请刷新列表核对后再试。';
   } finally {
     $('#password').value = '';
-    saving = $('#save').disabled = $('#cancel').disabled = $('#close').disabled = false;
+    resetPasswordNote();
+    saving = $('#generatePassword').disabled = $('#save').disabled = $('#cancel').disabled = $('#close').disabled = false;
   }
 };
 dialog.oncancel = event => { if (saving) event.preventDefault(); };
