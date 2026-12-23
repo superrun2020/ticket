@@ -210,6 +210,88 @@ class MailboxAdminTests(unittest.TestCase):
         self.client.cookies.clear()
         self.assertEqual(self.client.get(expanded).status_code, 401)
 
+    def test_project_dot_tenant_and_inbox_scope(self):
+        path = "/api/admin/project-mail/read-keys"
+        api = "/api/v1/mail/projects"
+        payload = {"workspace_id": "geekforest", "scope": "all_enabled_projects"}
+        app.init_db()  # additive schema is rerunnable
+        with app.db() as conn:
+            for i, mailbox in enumerate(["project-1", "project-2", "project-3", "project-4",
+                                         "eddy-1", "project-5x", "project-6", "project-7"]):
+                conn.execute("""INSERT INTO mailboxes(id,name,email,color,created_at,enabled,workspace_id)
+                    VALUES(?,?,?,'blue',?,?,?)""", (mailbox, "Sample" if i < 6 else "Other" if i == 6 else "Empty",
+                    f"m{i}@example.com", app.now(), int(i != 2), "eddy-personal" if i == 3 else "geekforest"))
+                if i == 7:
+                    continue
+                conn.execute("""INSERT INTO tickets(id,subject,customer_name,customer_email,mailbox_id,status,
+                    priority,assignee,created_at,updated_at) VALUES(?,'Support','T','t@example.com',?,
+                    ?,'normal','test',?,?)""", (f"t{i}", mailbox, "resolved" if i == 1 else "open", app.now(), app.now()))
+                for j, body in enumerate(["cannot connect", "still cannot connect", "secret outbound"]):
+                    conn.execute("""INSERT INTO messages(id,ticket_id,direction,sender_name,sender_email,body,created_at)
+                        VALUES(?,?,?,'Buyer','test@example.com',?,'2026-10-10T18:00:00+00:00')""",
+                        (f"m{i}-{j}", f"t{i}", "outbound" if j == 2 else "inbound", body))
+        self.assertEqual(self.client.post(path, json=payload, headers={"Origin": "https://other.invalid"}).status_code, 403)
+        self.assertEqual(self.client.post(path, json={"workspace_id": "geekforest"}).status_code, 422)
+        self.login("eddy-personal")
+        self.assertEqual(self.client.get(path).status_code, 403)
+        self.assertEqual(self.client.post(path, json=payload).status_code, 403)
+        self.login("geekforest")
+        self.assertEqual(self.client.post(api, json={}).status_code, 401)
+        grant = self.client.post(path, json=payload).json()
+        self.assertNotIn(grant["token"], self.client.get(path).text)
+        auth = {"Authorization": "Bearer " + grant["token"]}
+        view = {"view": "messages", "project": "Sample"}
+        with TestClient(app.app, base_url="https://testserver", headers=auth) as dot:
+            self.assertEqual(dot.post("/api/v1/mail/search", json={}).status_code, 401)
+            self.assertEqual(dot.get(path).status_code, 401)
+            res = dot.post(api, json={})
+            self.assertEqual(res.headers["cache-control"], "no-store")
+            projects = {p["project"]: p for p in res.json()["projects"]}
+            self.assertEqual(set(projects), {"Sample", "Empty", "Other"})
+            self.assertEqual(projects["Empty"]["messages"], 0)
+            p = projects["Sample"]
+            self.assertEqual((p["mailboxes"], p["messages"], p["tickets"], p["unresolved"]), (2, 4, 2, 1))
+            self.assertEqual(p["topics"]["连接与速度"]["tickets"], 2)
+            self.assertEqual(p["issue_tickets"], 2)
+            self.assertEqual(p["issues"][0]["problem"], "连接与速度")
+            self.assertEqual(set(p["issues"][0]["evidence"]), {"t0", "t1"})
+            self.assertNotIn("cannot connect", res.text)
+            for data in ({"view": "messages"}, {"cursor": "x"}, {"workspace_id": "eddy-personal"},
+                         {**view, "limit": 21}, {"start": "2026-10-11", "end": "2026-10-10"}):
+                self.assertEqual(dot.post(api, json=data).status_code, 422)
+            search = {**view, "query": "CONNECT", "topic": "连接与速度", "limit": 2, "end": "2026-10-10"}
+            page = dot.post(api, json=search).json()
+            self.assertEqual(page["next_cursor"], "m1-0")
+            self.assertNotIn("body", page["messages"][0])
+            page = dot.post(api, json={**search, "cursor": page["next_cursor"]}).json()
+            self.assertEqual([x["message_id"] for x in page["messages"]], ["m0-1", "m0-0"])
+            self.assertIsNone(page["next_cursor"])
+            self.assertEqual(dot.post(api, json={**view, "start": "2026-10-11"}).json()["messages"], [])
+            detail = dot.post(api, json={**view, "message_id": "m0-0"}).json()
+            self.assertEqual(detail["messages"][0]["body"], "cannot connect")
+            for mid in ("m0-2", "m2-0", "m3-0", "m4-0", "m5-0", "m6-0"):
+                self.assertEqual(dot.post(api, json={**view, "message_id": mid}).status_code, 404)
+                self.assertEqual(dot.post(api, json={**view, "cursor": mid}).status_code, 400)
+            with app.db() as conn:
+                self.assertEqual(conn.execute("SELECT is_read FROM messages WHERE id='m0-0'").fetchone()[0], 0)
+                conn.execute("UPDATE mailboxes SET enabled=0 WHERE id='project-1'")
+            self.assertEqual(dot.post(api, json={**view, "message_id": "m0-0"}).status_code, 404)
+            with app.db() as conn:
+                conn.execute("UPDATE users SET is_admin=0 WHERE id='user-admin'")
+            self.assertEqual(dot.post(api, json={}).status_code, 401)
+            with app.db() as conn:
+                conn.execute("UPDATE users SET is_admin=1 WHERE id='user-admin'")
+            self.assertEqual(self.client.post(path + "/" + grant["key"]["id"] + "/revoke", json={}).status_code, 200)
+            self.assertEqual(dot.post(api, json={}).status_code, 401)
+
+    def test_project_mail_triage(self):
+        from project_mail import topic
+        self.assertEqual(topic("Failed to deliver message", "cannot connect", ""), "投递异常")
+        self.assertEqual(topic("Help", "（无正文）", ""), "无正文")
+        self.assertEqual(topic("App crashing", "Please help", "无需回复"), "启动与崩溃")
+        self.assertEqual(topic("Support", "Hi\n> cannot connect", ""), "待甄别")
+        self.assertEqual(topic("Support", "How do I watch videos?", ""), "视频使用咨询")
+
     def test_dot_read_only_mail_and_scope(self):
         path = "/api/admin/mailboxes/support/read-keys"
         api = "/api/v1/mail/search"
@@ -240,6 +322,7 @@ class MailboxAdminTests(unittest.TestCase):
         auth = {"Authorization":"Bearer "+token}
         self.assertEqual(self.client.post(api,json={}).status_code,401)
         with TestClient(app.app,base_url="https://testserver",headers=auth) as dot:
+            self.assertEqual(dot.post("/api/v1/mail/projects",json={}).status_code,401)
             self.assertEqual(dot.get("/api/admin/mailboxes").status_code,401)
             self.assertEqual(dot.post("/api/mail/incoming",json={}).status_code,401)
             self.assertEqual(dot.post(api,json={"mailbox_id":"sales"}).status_code,422)
