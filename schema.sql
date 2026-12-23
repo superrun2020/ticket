@@ -156,3 +156,10 @@ CREATE TABLE IF NOT EXISTS mailbox_read_keys (
   created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_mailbox_keys_owner ON mailbox_read_keys(user_id, workspace_id, mailbox_id);
+
+-- Dedicated GeekForest project grants. Single-mailbox tokens cannot authorize this API.
+CREATE TABLE IF NOT EXISTS project_mail_read_keys (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), digest TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_project_mail_keys_user ON project_mail_read_keys(user_id,expires_at);
